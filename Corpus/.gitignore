@@ -1,0 +1,4 @@
+# Drop your PDFs in here; retrieve.py indexes whatever it finds.
+*
+!.gitignore
+!retrieve.py

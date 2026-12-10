@@ -30,6 +30,21 @@ export PYTHONPATH="$RAG:$ROOT/moshi-rag/moshi:$RAG/Corpus${PYTHONPATH:+:$PYTHONP
 # module, or `cmd:...` for a script in any language.
 export MIBURI_RAG_BACKEND="${MIBURI_RAG_BACKEND:-python:retrieve:retrieve}"
 
+# One HF cache for everything the demo fetches by repo name. MIBURI's loaders
+# pass cache_dir="./assets_dep/kyutai_cache" explicitly, but the STT (loaded
+# through moshi-rag's loaders) and the ARC encoder's Llama tokenizer
+# (transformers) use the default cache -- which follows HF_HOME, so without this
+# they would miss the copies already in kyutai_cache and re-download them.
+export HF_HUB_CACHE="${HF_HUB_CACHE:-$ROOT/miburi/assets_dep/kyutai_cache}"
+
+# The Llama tokenizer is a gated repo, so the hub needs a token even for a cache
+# hit. The token lives under HF_HOME by default; if HF_HOME points somewhere
+# without one, fall back to the standard location `huggingface-cli login` uses.
+if [[ -z "${HF_TOKEN:-}" && -z "${HF_TOKEN_PATH:-}" && ! -f "${HF_HOME:-$HOME/.cache/huggingface}/token" \
+      && -f "$HOME/.cache/huggingface/token" ]]; then
+    export HF_TOKEN_PATH="$HOME/.cache/huggingface/token"
+fi
+
 # The ARC encoder loads from disk instead of re-fetching 12 GB, and stays in
 # bf16 on CPU (int8 QLinear needs CUDA, and xformers has no CPU backend -- the
 # SDPA fallback in arc_encoder.py covers that).

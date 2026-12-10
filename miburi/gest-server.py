@@ -1,6 +1,7 @@
 # Modified from 
 import argparse
 import asyncio
+import contextlib
 from dataclasses import dataclass
 import inspect
 import random
@@ -523,7 +524,10 @@ class ServerState:
             if self.stt is None:
                 return
             try:
-                while True:
+                # Must stop with the connection: handle_chat gathers this
+                # coroutine under self.lock, so a loop that never returns holds
+                # the lock forever and every later connection hangs.
+                while not close:
                     for text in self.stt.poll_words():
                         self.rag.note_text(text)
                     await asyncio.sleep(0.1)
@@ -793,6 +797,9 @@ class ServerState:
                 await motion_ws.close()
                 await motion_session.close()
         log("info", f"session retrieval stats: {self.rag.stats()}")
+        if self.stt is not None:
+            log("info", f"asr totals since start: {self.stt.n_words} words, "
+                        f"{self.stt.n_dropped} audio chunks dropped")
         log("info", "done with connection")
         return ws
 
@@ -841,8 +848,11 @@ def main():
     parser.add_argument("--stt-device", type=str, default="cpu",
                         help="Device for the local ASR (default cpu, to leave VRAM for Moshi).")
     parser.add_argument("--stt-threads", type=int, default=6,
-                        help="Torch threads for the ASR. Measured 1.22x realtime at 6 on this "
-                             "12-core box; 12 drops to 0.47x through oversubscription.")
+                        help="Torch threads for the ASR. 12 is slower than 6 on this 12-thread "
+                             "box (0.47x vs 1.22x realtime, bf16) through oversubscription.")
+    parser.add_argument("--stt-bf16", action="store_true",
+                        help="Keep the CPU ASR in bf16 instead of int8. bf16 measured 0.88x "
+                             "realtime here (drops speech); int8 1.68x, same transcript.")
     parser.add_argument("--stt-repo", type=str, default="kyutai/stt-1b-en_fr-candle",
                         help="HF repo for the local ASR model.")
     parser.add_argument("--motion-vis-port", type=int, default=9900, help="Port for motion visualization server.")
@@ -1105,7 +1115,15 @@ def main():
                 from moshi.models import loaders as _stt_loaders
                 stt_ckpt = _stt_loaders.CheckpointInfo.from_hf_repo(args.stt_repo)
                 stt_mimi = stt_ckpt.get_mimi(device=stt_device)
-                local_stt = LocalSpeechToText(stt_mimi, hf_repo=args.stt_repo, device=stt_device)
+                # bf16 on CPU is slower than realtime here (0.88x); int8 1.68x.
+                stt_int8 = not args.stt_bf16 and torch.device(stt_device).type == "cpu"
+                quant = contextlib.nullcontext()
+                if stt_int8:
+                    from .rag.stt_int8 import int8_stt_weights
+                    quant = int8_stt_weights(_stt_loaders)
+                with quant:
+                    local_stt = LocalSpeechToText(stt_mimi, hf_repo=args.stt_repo, device=stt_device)
+                log("info", f"local STT weights: {'int8' if stt_int8 else 'bf16'}")
                 from .rag.stt_worker import STTWorker
                 stt = STTWorker(local_stt, num_threads=args.stt_threads)
                 log("info", "local STT loaded")
@@ -1129,6 +1147,12 @@ def main():
             # startup hook, which runs inside the event loop that will own it.
             async def _start_stt(_app):
                 stt.start()
+                # aiohttp accepts connections only once the startup hooks
+                # finish, so a call cannot start while a CUDA ASR is still
+                # capturing its graphs (see STTWorker._warmup_cuda_graphs).
+                loop = asyncio.get_running_loop()
+                if not await loop.run_in_executor(None, stt.ready.wait, 300):
+                    log("warning", "local STT not ready after 300 s; serving anyway")
                 log("info", "local STT started")
 
             async def _stop_stt(_app):
@@ -1220,7 +1244,10 @@ def main():
                     )
 
                 request_host = request.host.split(":", 1)[0]
-                motion_ui_url = f"http://{request_host}:{args.viser_port}"
+                # Behind a tunnel or proxy the viewer is not on this host at
+                # --viser-port, and an https page cannot frame an http one.
+                motion_ui_url = (os.environ.get("MIBURI_MOTION_UI_URL")
+                                 or f"http://{request_host}:{args.viser_port}")
                 html = build_dashboard_html(
                     "/?mode=audio", motion_ui_url,
                     minimal_audio_ui=args.minimal_audio_ui,

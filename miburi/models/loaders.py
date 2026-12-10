@@ -657,7 +657,11 @@ def get_moshi_lm(
             state = load_file(filename, device=str(device))
             for key, value in state.items():
                 if value.dtype.is_floating_point:
-                    if key.startswith('condition_provider.') or key.startswith('fuser.'):
+                    if key.endswith('weight_scb'):
+                        # int8 QLinear scales from a pre-quantized (q8)
+                        # checkpoint: QLinear requires them in float32.
+                        value = value.float()
+                    elif key.startswith('condition_provider.') or key.startswith('fuser.'):
                         # Conditioners stay in float32: the ARC bridge runs on
                         # CPU, where bf16 matmul is slow and the projection is
                         # cheap enough that full precision costs nothing.
@@ -679,6 +683,13 @@ def get_moshi_lm(
             load_weights = getattr(cond, "load_weights", None)
             if callable(load_weights):
                 load_weights()
+            # The checkpoint was loaded onto the model's device, which drags
+            # the conditioner tensors it carries (e.g. the ARC encoder's
+            # output_proj) there too. Once every tensor is materialised, put
+            # each conditioner back on the device it was built for.
+            pinned = getattr(cond, "device", None)
+            if pinned is not None and filename is not None:
+                cond.to(pinned)
 
     if lora:
         assert not lm_kwargs.get("quantize"), (

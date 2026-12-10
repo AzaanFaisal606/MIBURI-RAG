@@ -1,82 +1,216 @@
-# MIBURI RAG — working notes
+# MIBURI RAG — project context
 
-Fork of `m-hamza-mughal/miburi` at **`2a32e03`** (2026-07-20). The gesture stack
-is upstream's and stays that way; the language model underneath it is MoshiRAG
-instead of Moshi, so replies can be grounded in retrieved text.
+## What we are building
+
+An **AI marketing assistant that can sit in a Zoom call**. It appears as a
+gesturing avatar, holds a live spoken conversation (full-duplex: it listens
+while it talks and can be interrupted), and answers questions about *the
+company* — products, prices, policies, launches — by looking them up in the
+company's own documents rather than inventing them.
+
+Two published systems do most of the work, and this repo joins them:
+
+- **MIBURI** gives the avatar a body: realtime co-speech gestures and facial
+  expressions, driven by a speech model's tokens.
+- **MoshiRAG** gives it knowledge: a speech model that notices when it needs a
+  fact, fetches it in the background, and folds it into the reply mid-sentence.
+
+**Where it is today:** works end to end on Modal (one RTX PRO 6000, released
+precision): a browser page for the voice conversation plus a Viser 3D viewer
+for the avatar. Run 1 (2026-11-26, `results.md`): retrieval and ASR 5/5,
+~55 ms per 80 ms frame. Zoom integration (virtual camera + mic) is not built.
+Local 12 GB runs still work but are tight (`local_inference.md`).
+
+## The original MIBURI
+
+Mughal, Dabral, Demberg, Theobalt — *MIBURI: Towards Expressive Interactive
+Gesture Synthesis*, CVPR 2026 ([arXiv 2603.03282](https://arxiv.org/abs/2603.03282),
+[project page](https://vcai.mpi-inf.mpg.de/projects/MIBURI/),
+[code](https://github.com/m-hamza-mughal/miburi)).
+
+The first *online, causal* model for full-body gestures + face during live
+dialogue. Pipeline, per 80 ms frame:
+
+1. **Moshi 7B** ([Kyutai](https://arxiv.org/abs/2410.00037)) — a full-duplex
+   speech-text model. It hears the user through the **Mimi** audio codec and
+   generates its own spoken reply as text tokens + Mimi audio tokens.
+2. Those tokens form a `[B, 9, T]` conditioning tensor (row 0 text, rows 1–8
+   Mimi codes) for the **gesture LM** (`GTemporalDepthModel3`), a 2-D causal
+   transformer over time × body-part token levels.
+3. Three **body-part gesture codecs** (upper body + hands, lower body +
+   translation, face) decode those tokens to SMPL-X parameters at 25 fps.
+4. `motion_vis_server.py` poses an SMPL-X (or Mixamo) body and streams it to
+   a Viser viewer.
+
+The avatar gestures to **Moshi's own reply** — so whatever changes what the
+model says changes the gestures with it, without retraining anything.
+
+Stock MIBURI needs 24 GB+ of VRAM (bf16 Moshi 7B) and only knows what Moshi
+learned in pre-training — useless for talking about one specific company.
+
+## What this fork changes, and why
+
+Fork of `m-hamza-mughal/miburi` at **`2a32e03`** (2026-07-20). The gesture
+stack is untouched; the language model underneath is swapped.
+
+**MoshiRAG instead of Moshi** — Chien et al., *MoshiRAG: Asynchronous Knowledge
+Retrieval for Full-Duplex Speech Language Models*
+([arXiv 2604.12928](https://arxiv.org/abs/2604.12928),
+[code](https://github.com/kyutai-labs/moshi-rag),
+[weights](https://huggingface.co/kyutai/moshika-rag-pytorch-bf16)). It emits a
+`<ret>` text token (id 4) when a question needs outside knowledge. Retrieval
+runs in parallel while the model keeps talking ("let me check…"); the retrieved
+text is compressed by an **ARC-Encoder** (Pilchen et al.,
+[arXiv 2510.20535](https://arxiv.org/abs/2510.20535)) and summed into the LM
+input one row per step, so the rest of the reply is grounded without restarting
+it. Because MIBURI's gestures follow the LM's tokens, the avatar keeps
+gesturing to the grounded reply for free.
+
+| file | change | why |
+| --- | --- | --- |
+| `miburi/conditioners/arc_encoder.py` | new — ARC-Encoder conditioner, ported from moshi-rag with `patches/arc_encoder.patch` | turns retrieved text into the per-step tensor the LM sums in; runs without xformers (pure-torch SDPA + block-diagonal masks) |
+| `miburi/conditioners/base.py` | `streaming_sum` fuse method + `get_streaming_sum`; conditions masked before fusing; output projection honours its own dtype; conditioners keep their own device | lets a reference arrive mid-stream; lets the ARC encoder live on CPU |
+| `miburi/models/lm.py` | `rag_token_id`; `forward_text` takes pre-embedded input + a per-step streaming sum; `LMGen` owns prepend/streaming-sum buffers (moved to the LM's device), `update_streaming_sum`, and re-primes the speaker prompt after every reset; the first text token after every reset is forced to padding; `quantize=True` skips the conditioners | MoshiRAG's generation loop, ported into MIBURI's LM; the ARC encoder must stay bf16 on CPU; a sampled step-0 token (near-uniform logits) sends Moshi into an endless monologue |
+| `miburi/models/loaders.py` | `arc_encoder`/`multi_arc_encoder` types, `streaming_sum` fuser, non-strict load + `load_weights` pass, conditioners returned to their pinned device after loading, int8 scales (`weight_scb`) kept float32, `get_rag_lm_kwargs()` | the ARC weights ship separately from the Moshi checkpoint; a pre-quantized checkpoint loads as-is |
+| `miburi/rag/` | new — `RetrievalManager`, pluggable text-in/text-out backends, `STTWorker` (on CUDA it captures the ASR's CUDA graphs at startup), int8 loading for the CPU ASR (`stt_int8.py`) | watches for `<ret>`, runs retrieval + encoding off the audio thread; bf16 ASR is slower than realtime on this CPU; a lazy capture on the ASR thread would collide with the audio loop on a shared GPU |
+| `miburi/gest-server.py` | retrieval + streaming ASR wired into the audio loop; ASR loop ends with the connection; int8 ASR by default (`--stt-bf16` to opt out); per-call ASR totals logged; connections wait for the ASR to be ready; `MIBURI_MOTION_UI_URL` overrides the viewer iframe URL | the query is built from what the *user* said; behind a tunnel the viewer has its own https URL |
+| `miburi/motion_vis_server.py` | SMPL-X on CPU by default (`MIBURI_VIS_DEVICE`), 1 torch thread (`MIBURI_VIS_THREADS`) | a second CUDA context costs ~196 MB the card doesn't have; the default thread pool spun ~2 cores away from the ASR |
+| `miburi/run_gestinference.py` | recognises the MoshiRAG conditioner set | |
+| `Corpus/retrieve.py` | new — BM25 over the PDFs in `Corpus/` | the reference backend: the "company documents" |
+| `Corpus/make_demo_docs.py` | new — writes a made-up company corpus | verifiable test data (below) |
+| `run_rag_demo.sh` | launcher; documents every env var it sets | |
+| `modal_app.py`, `modal_requirements.txt`, `configs/moshika_rag_bf16.json` | new — the demo on a Modal RTX PRO 6000 at released precision (bf16 LM, fp32 ARC under bf16 autocast, bf16 ASR, all on GPU) | the 12 GB card forced int8 and CPU placement |
+
+Everything else is upstream byte-for-byte. **Don't edit upstream files outside
+this table** — a small diff is what keeps rebasing on upstream possible.
+
+## How a question flows through the system
+
+```
+mic ──► gest-server (asyncio, 80 ms frames, ~55 ms spent on Modal)
+          ├─► Mimi ─► MoshiRAG (GPU) ─► text + audio tokens ─► speaker
+          │                  │                     └─► gesture LM + codecs (GPU) ─► viewer (CPU)
+          │                  └─ emits <ret> ─► RetrievalManager.maybe_trigger
+          └─► STTWorker thread (kyutai/stt-1b-en_fr) ─► user transcript ─┘
+                                                             │
+         worker thread: backend.retrieve(transcript) ─► ARC encode
+                                                             │
+         audio loop: manager.poll() ─► lm_gen.update_streaming_sum(ref) ─► 1 row/step
+```
+
+- The query comes from the **user's** words (streaming ASR,
+  [Kyutai STT / DSM, arXiv 2509.08753](https://arxiv.org/abs/2509.08753)).
+  Moshi emits `<ret>` *before* it speaks, so its own monologue is empty then.
+- **Nothing may block the audio loop.** Retrieval and ARC encoding run on the
+  `rag` worker thread; ASR runs on its own thread with its own event loop.
+- `update_streaming_sum` requires `cfg_coef == 1` (the server default).
+
+Placement: on Modal everything is on the GPU (bf16 LM and ASR, fp32 ARC under
+bf16 autocast). Locally the LM is int8 and the ARC encoder and ASR run on CPU
+(`local_inference.md`).
 
 ## Layout
 
-This repo is one directory in a larger tree and resolves paths relative to its
-own location:
-
 ```
-MIBURI/
-├── miburi/          upstream clone — READ-ONLY, never patch
-├── moshi-rag/       kyutai-labs/moshi-rag + our two patches (streaming ASR only)
-├── weights/         MoshiRAG + ARC checkpoints and their derivatives
+MIBURI-clean/
+├── miburi/          upstream clone @ 2a32e03 — READ-ONLY, never patch
+│   ├── assets_dep/      SMPL-X, y_bot, demo static, kyutai_cache (HF cache for the demo)
+│   └── experiments/     released gesture checkpoints
+├── moshi-rag/       kyutai-labs/moshi-rag + our two patches — used for its streaming ASR only
+├── weights/         moshika-rag-pytorch-bf16/model.q8.safetensors, ARC4_Encoder_Llama/model.bf16.safetensors
+├── MIBURI User/     sibling repo: offline pipeline + the weight-derivation scripts
 └── MIBURI RAG/      ← this repo
-    ├── assets_dep/      symlinks into ../miburi/assets_dep/
-    └── experiments/     symlinks into ../miburi/experiments/
+    ├── assets_dep/, experiments/   symlinks into ../miburi/
+    ├── Corpus/                      the documents the assistant knows about
+    ├── patches/                     the moshi-rag patches (see patches/README.md)
+    ├── modal_app.py                 the Modal deployment (setup / check / serve / session)
+    ├── results.md                   test results
+    └── local_inference.md           running on the 12 GB card, and its limits
 ```
 
-`assets_dep/` and `experiments/` are empty here by design — they're linked to the
-clone, not copied. The Mimi/tokenizer cache written into the clone's
-`assets_dep/kyutai_cache` is the one sanctioned write to it.
+`run_rag_demo.sh` sets `HF_HUB_CACHE` to `miburi/assets_dep/kyutai_cache`, the
+one sanctioned write into the clone, so every model resolves from there and
+nothing silently re-downloads. The Llama tokenizer is gated: the script falls
+back to `~/.cache/huggingface/token` when `HF_HOME` has none.
 
-## What this fork changes
+## Running it
 
-| file | change |
-| --- | --- |
-| `conditioners/arc_encoder.py` | new — ARC-Encoder conditioner, ported from moshi-rag with `patches/arc_encoder.patch` applied |
-| `conditioners/base.py` | `streaming_sum` fuse method + `get_streaming_sum`; conditions masked before fusing; output projection honours its own dtype; conditioners keep the device they were built on |
-| `models/lm.py` | `rag_token_id`; `forward_text` takes pre-embedded input and a per-step streaming sum; `LMGen` carries the prepend/streaming-sum buffers and gains `update_streaming_sum` |
-| `models/loaders.py` | `arc_encoder`/`multi_arc_encoder` types, `streaming_sum` in the fuser, non-strict load + a `load_weights` pass for conditioners owning external weights, `get_rag_lm_kwargs()` |
-| `miburi/rag/` | new — `RetrievalManager`, a text-in/text-out backend, `stt_worker` |
-| `gest-server.py` | retrieval + ASR wired into the audio loop |
-| `motion_vis_server.py` | SMPL-X on CPU by default (`MIBURI_VIS_DEVICE`) |
-| `run_gestinference.py` | recognises the MoshiRAG conditioner set |
-| `Corpus/retrieve.py` | new — BM25 over local PDFs, the reference backend |
+```bash
+modal run modal_app.py::setup   # once (conda env `modal`, modal-client; NOT `conda install modal`)
+modal run modal_app.py::serve   # prints the URLs; Ctrl-C ends it; 2 h cap
+bash run_rag_demo.sh            # local: localhost:8998, viewer on :8081
+```
 
-Everything else is upstream, byte-for-byte. **Don't edit upstream files that
-aren't in this table** — keeping the diff small is what makes rebasing possible.
+`modal_app.py` mirrors the local `miburi` env (torch 2.9.0+cu130); the
+Llama tokenizer is copied from the local HF cache, so no HF token is on Modal.
+Don't install the Modal client into `miburi`.
 
-## How retrieval actually works
+Local env: conda env `miburi` (`~/miniforge3/envs/miburi/bin/python`, override with
+`MIBURI_PYTHON`). Retrieval backend: `MIBURI_RAG_BACKEND` — `python:module:func`,
+`cmd:...`, or unset for a null backend that only logs `<ret>`.
 
-`<ret>` (token id 4) on the text stream means "I want external knowledge".
-`RetrievalManager.maybe_trigger` sees it, hands the recent ASR transcript to the
-backend on a worker thread, and the audio loop carries on. When
-`manager.poll()` returns, the reference has been encoded by the ARC encoder into
-a `[T, dim]` tensor; `lm_gen.update_streaming_sum(ref)` queues it and one row is
-summed into the LM input per step. The utterance in flight is never restarted.
-
-Retrieval must never block the audio loop: the frame budget is 80 ms and ~46 ms
-is already spent. ARC encoding alone costs ~730 ms on CPU.
-
-## Constraints that drive the design
-
-One RTX 5070 — **12 GB VRAM**, Blackwell sm_120, so the CUDA 13 torch build.
-31 GB RAM.
-
-- Moshi is **int8**; bf16 is 15.4 GB and does not fit.
-- The ARC encoder is **bf16 on CPU** — int8 QLinear needs CUDA, and there's no
-  room for 6 GB beside Moshi.
-- The viewer subprocess runs SMPL-X on CPU: a second CUDA context is ~196 MB out
-  of ~0.7 GB spare.
-- **xformers is optional.** It has no CPU backend. `arc_encoder.py` falls back to
-  torch SDPA and carries pure-torch block-diagonal attention masks.
-  `ARC_ATTENTION=sdpa|xformers` forces the choice.
-
-## Before touching the conditioner path
+**Before touching the conditioner path**, run the no-weights check (~70 s):
 
 ```bash
 python "../MIBURI User/scripts/test_rag_conditioners.py" --device cpu --skip-weights
 ```
 
-Builds the LM, encodes a reference, injects it, steps the generator — no weights
-needed. It's the fastest way to find out you broke something.
+## The test corpus
+
+`Corpus/make_demo_docs.py` writes three PDFs about **Bluebird Bikes**, an
+invented e-bike company. Every fact is made up, so if the avatar says one, it
+came through retrieval. Regenerate with `python Corpus/make_demo_docs.py &&
+python Corpus/retrieve.py --rebuild`. Questions to ask out loud:
+
+| ask | answer in the docs |
+| --- | --- |
+| Who is the CEO of Bluebird Bikes? | Maya Lopez |
+| How much does the Sparrow cost? | 1,200 dollars (red or teal, 40 miles per charge) |
+| How much is the Falcon? | 2,400 dollars, 60 miles, black |
+| What's the office dog called? | Pickles, a beagle |
+| Is there a discount code? | SPRING20, 20 percent off |
+| When is the launch event? | June 12, Portland waterfront |
+| How long is the battery warranty? | 1 year (frame: 3 years) |
+
+Test BM25 alone without the model: `python Corpus/retrieve.py "who is the CEO"`.
+For a real deployment, drop the company's PDFs into `Corpus/` instead.
+
+## Open work
+
+- **Query is cut off.** The query is snapshotted the instant `<ret>` fires,
+  before the ASR has caught up (~0.5 s lag), so 4 of 5 Run 1 queries were
+  truncated. Fine on the tiny Bluebird corpus; will miss on a real one. Fix:
+  wait ~0.5 s before snapshotting, as upstream does. The 400-char transcript
+  tail (`rag/manager.py`) can also mix in earlier questions.
+- **Coverage.** Run 1 only asked the CEO question; the rest of the table above
+  is untested. A larger, realistic corpus is next.
+- **The main checkpoint loads with `strict=False`** (`loaders.py`). Because the
+  model is built on `meta`, a missing tensor fails at first use rather than
+  loading random, but unexpected keys are silently dropped and nothing is
+  reported at load time. Validate missing/unexpected keys there.
+- `MIBURI User/scripts/test_rag_conditioners.py` without `--skip-weights` OOMs on
+  CUDA: it builds the full bf16 LM on the card before quantizing. The server
+  path (`CheckpointInfo.get_moshi`) builds on `meta` and is the one to test.
+- **Zoom integration** — virtual camera + mic — not started.
+
+## Licensing — read before any commercial use
+
+MIBURI weights are **CC-BY-NC 4.0** and SMPL-X is **non-commercial**; the
+ARC-Encoder inherits the **Llama 3.2 license**; MoshiRAG and Kyutai STT are
+CC-BY 4.0. As built, this is a **research demo**. A commercial marketing
+product would need a commercially licensed body model and gesture weights.
+
+## References
+
+- MIBURI — Mughal et al., CVPR 2026. [arXiv 2603.03282](https://arxiv.org/abs/2603.03282)
+- Moshi — Défossez et al., 2024. [arXiv 2410.00037](https://arxiv.org/abs/2410.00037)
+- MoshiRAG — Chien et al., 2026. [arXiv 2604.12928](https://arxiv.org/abs/2604.12928) · [kyutai-labs/moshi-rag](https://github.com/kyutai-labs/moshi-rag)
+- ARC-Encoder — Pilchen, Grave, Pérez, TMLR 2026. [arXiv 2510.20535](https://arxiv.org/abs/2510.20535)
+- Kyutai STT (Delayed Streams Modeling), 2025. [arXiv 2509.08753](https://arxiv.org/abs/2509.08753)
+- Upstream docs: `README.upstream.md` (training, datasets, configs, citation)
 
 ## Working style
 
 - Verify against the source before repeating a claim; cite `file:line`.
 - Use `conda`/`mamba`, not `venv` + `pip`.
-- Nothing we generate goes inside the upstream clone.
+- Nothing we generate goes inside the upstream clone (`kyutai_cache` excepted).

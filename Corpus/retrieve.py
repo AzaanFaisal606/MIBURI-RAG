@@ -92,7 +92,11 @@ def chunk(text: str, source: str) -> list[dict]:
         piece = piece.strip()
         if len(piece) > 100:
             out.append({"text": piece, "source": source})
-        start = max(end - CHUNK_OVERLAP, end) if end > start else end
+        if end >= len(text):
+            break
+        # Step back by the overlap so a fact straddling a cut appears whole in
+        # one of the two passages; always advance, however short the cut.
+        start = max(end - CHUNK_OVERLAP, start + 1)
     return out
 
 

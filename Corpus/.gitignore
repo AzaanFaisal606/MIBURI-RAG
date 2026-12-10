@@ -1,4 +1,6 @@
 # Drop your PDFs in here; retrieve.py indexes whatever it finds.
+# make_demo_docs.py writes a made-up test corpus (bluebird_*.pdf).
 *
 !.gitignore
 !retrieve.py
+!make_demo_docs.py

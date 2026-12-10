@@ -425,7 +425,11 @@ def main() -> None:
                              "SMPL-X mesh.")
     args = parser.parse_args()
 
-    
+    # One SMPL-X frame costs ~2.6 ms on CPU at 1, 2 or 6 torch threads alike,
+    # but the default 6-thread pool spun at ~35% per thread (~2 cores in all)
+    # and starved the CPU ASR in gest-server.
+    torch.set_num_threads(int(os.environ.get("MIBURI_VIS_THREADS", "1")))
+
     smplx_path = Path(args.smplx_dir).resolve()
     print(f"Loading SMPLX model from: {smplx_path}")
     smplx_model = make_smplx_model(smplx_path, gender="NEUTRAL_2020")

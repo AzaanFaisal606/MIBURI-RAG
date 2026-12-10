@@ -206,7 +206,14 @@ class LMModel(StreamingContainer):
         self.to(device=device, dtype=dtype)
         self._init_weights()
         if quantize:
+            # Conditioners stay unquantized: the ARC encoder runs bf16 on CPU,
+            # where int8 QLinear cannot run, and the q8 checkpoint stores the
+            # conditioner weights as-is (quantize_moshi_q8.py strips them before
+            # quantizing). The encoder opts into int8 on its own via
+            # ARC_ENCODER_QUANTIZE.
+            condition_provider, self.condition_provider = self.condition_provider, None
             replace_linear_with_qlinear(self)
+            self.condition_provider = condition_provider
 
     @property
     def initial_token_id(self) -> int:
@@ -601,12 +608,16 @@ class LMGen(StreamingModule[_LMGenState]):
             condition_sum = fuser.get_sum(self.condition_tensors)
             condition_prepend = fuser.get_prepend(self.condition_tensors)
             condition_streaming_sum = fuser.get_streaming_sum(self.condition_tensors)
+            # Conditioners may live on another device (the ARC encoder is on
+            # CPU); the buffers the step loop reads must be on the LM's.
+            device = lm_model.device
             if condition_sum is not None:
-                condition_sum = condition_sum.to(dtype)
+                condition_sum = condition_sum.to(device=device, dtype=dtype)
             if condition_prepend is not None:
-                condition_prepend = condition_prepend.to(dtype)
+                condition_prepend = condition_prepend.to(device=device, dtype=dtype)
             if condition_streaming_sum is not None:
-                condition_streaming_sum = condition_streaming_sum.to(dtype).clone()
+                condition_streaming_sum = condition_streaming_sum.to(
+                    device=device, dtype=dtype).clone()
 
         if self.force_streaming_sum and condition_streaming_sum is None:
             condition_streaming_sum = torch.zeros(
@@ -640,13 +651,22 @@ class LMGen(StreamingModule[_LMGenState]):
                 assert state.condition_streaming_sum.shape[0] == batch_size, \
                     "CFG requires 2x more conditions."
         state.exit_stack.enter_context(self.lm_model.streaming(batch_size))
-        state.reset_callback = self.lm_model.reset_streaming
 
         # `prepend` conditioning is not part of the step loop: it is pushed
-        # through the transformer once, here, so the streaming KV cache starts
-        # already holding it.
-        if state.condition_prepend is not None and state.condition_prepend.shape[1] > 0:
-            self.lm_model.forward_text(sequence_emb=state.condition_prepend)
+        # through the transformer once so the streaming KV cache starts already
+        # holding it. A reset wipes that cache, so it is re-applied after every
+        # reset too -- the server resets at the start of each connection.
+        def _prime_prepend() -> None:
+            if state.condition_prepend is not None and state.condition_prepend.shape[1] > 0:
+                with torch.no_grad():
+                    self.lm_model.forward_text(sequence_emb=state.condition_prepend)
+
+        def _reset_callback() -> None:
+            self.lm_model.reset_streaming()
+            _prime_prepend()
+
+        state.reset_callback = _reset_callback
+        _prime_prepend()
         return state
 
     def update_streaming_sum(self, reference: torch.Tensor) -> None:
@@ -763,6 +783,14 @@ class LMGen(StreamingModule[_LMGenState]):
         assert text_token.shape[2] == 1
         assert text_token.shape[1] == 1, "Only one text stream supported."
         text_token = text_token[:, 0, 0]  # shape is [B]
+        if state.offset == 0:
+            # The first step's text logits carry no information: training clips
+            # start mid-conversation, so the opening word is unknowable and the
+            # distribution is near-uniform (~10.0 nats of a 10.4 maximum).
+            # Sampling from it picks a random word ~40% of the time, and Moshi
+            # then never leaves the monologue it thinks it is in. Every stream
+            # (and every reset) starts on padding instead.
+            text_token = torch.full_like(text_token, lm_model.text_padding_token_id)
         audio_tokens = state.graphed_depth(text_token, transformer_out)
         # GestureLM: you would need some kind of cache here for both texttransformer_out, audio_tokens and maybe text_token
         # this cache will have length of spacing between gesture and audio tokens i.e 5 (4 previous + 1 current)

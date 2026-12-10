@@ -5,9 +5,9 @@
 
 `LocalSpeechToText.send_audio` is declared async but its body is synchronous
 torch work, so awaiting it from the server's event loop blocks every other
-coroutine -- including the 80 ms audio frame loop, which already spends ~46 ms.
-Measured on this machine the ASR runs at ~1.2x realtime on CPU, meaning a 4 s
-utterance costs ~3.3 s of compute; inline, that is fatal.
+coroutine -- including the 80 ms audio frame loop, which already spends ~58 ms.
+Measured on this machine the ASR costs ~48 ms per 80 ms frame on CPU in int8
+(~91 ms in bf16, i.e. slower than realtime); inline, either is fatal.
 
 So the ASR gets a dedicated thread with its own event loop. Audio is handed over
 without blocking, transcribed words come back through a thread-safe queue, and
@@ -38,6 +38,9 @@ class STTWorker:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop = threading.Event()
+        # Set once the ASR can take audio. On CUDA that is after warmup (below),
+        # so the server can hold connections back until then.
+        self.ready = threading.Event()
         self.n_dropped = 0
         self.n_words = 0
 
@@ -55,10 +58,32 @@ class STTWorker:
         except Exception as exc:
             log("error", f"stt worker died: {exc!r}")
         finally:
+            # Never leave the server waiting on an ASR that is not coming.
+            self.ready.set()
             self._loop.close()
+
+    async def _warmup_cuda_graphs(self, seconds: float = 1.0) -> None:
+        """Capture the ASR's CUDA graphs now, before any call starts.
+
+        Upstream builds the graphs lazily, on the first frames it sees. On CUDA
+        that would be the first live call, with this thread capturing while the
+        audio loop runs Moshi on the same GPU. A capture in progress forbids
+        other threads from making unsafe CUDA calls, so either side can fail.
+        Feeding a second of silence here captures every graph while the server
+        is idle; `start_up()` then resets the streaming state, the frame
+        counter and the output queue, so the warmup leaves nothing behind.
+        """
+        sr = int(self.stt.mimi.sample_rate)
+        await self.stt.send_audio(np.zeros(int(sr * seconds), dtype=np.float32))
+        await self.stt.start_up()
 
     async def _main(self) -> None:
         await self.stt.start_up()
+        device = getattr(self.stt, "_device", None)
+        if device is not None and getattr(device, "type", None) == "cuda":
+            await self._warmup_cuda_graphs()
+            log("info", "stt cuda graphs captured")
+        self.ready.set()
         log("info", f"stt worker running ({self.num_threads} torch threads)")
 
         async def feed():
@@ -74,6 +99,12 @@ class STTWorker:
                     await self.stt.send_audio(chunk)
                 except Exception as exc:
                     log("error", f"stt send_audio failed: {exc!r}")
+                # send_audio never actually suspends (its torch work is
+                # synchronous) and the blocking get() above only falls through
+                # to a yield after 100 ms of silence on the wire, which a live
+                # connection never has. Without this, drain() does not run for
+                # the whole session and retrieval sees no words.
+                await asyncio.sleep(0)
 
         async def drain():
             try:

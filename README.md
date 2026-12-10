@@ -18,7 +18,13 @@ Results: [`docs/results.md`](docs/results.md).
   (`MIBURI_RAG_BACKEND`). `miburi/rag/backends/bm25.py` is the reference one:
   BM25 over the PDFs in `Corpus/`, no vector store, no server.
 - **Streaming ASR wired in** (Kyutai STT), so the retrieval query is built from
-  what the user said rather than from Moshi's own monologue.
+  what the user said rather than from Moshi's own monologue. The query is taken
+  0.8 s after `<ret>`, once the ASR has caught up with the end of the question,
+  and holds only the current question: the words since the previous query and
+  since the last pause.
+- **ASR box on the Moshi page**, under its transcript: what the ASR heard, the
+  words sent as the query highlighted, and whether each lookup was injected
+  (`miburi/rag/asr_panel.py`, `miburi/rag/static/`).
 - **Runs without xformers.**
 
 Files changed: `conditioners/{base,arc_encoder}.py`, `models/{lm,loaders}.py`,
@@ -103,6 +109,7 @@ For your own documents, drop PDFs into `Corpus/`; they are uploaded with the rep
 - [`docs/moshi-fork.md`](docs/moshi-fork.md): the pinned `moshi-rag` fork (streaming ASR) and how to update it
 - [`docs/local_inference.md`](docs/local_inference.md): historical notes on the old 12 GB int8 path (weight prep in `scripts/local/`)
 - `tests/test_rag_conditioners.py`: the conditioner check (`--device cpu --skip-weights`, ~70 s, no weights)
+- `tests/test_asr_events.py`: the query delay, the current-question query and the ASR box events (seconds, no GPU)
 - [`README.upstream.md`](README.upstream.md): upstream's README (training, datasets, citation)
 
 ## Licensing

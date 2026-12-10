@@ -84,7 +84,7 @@ Some things are deliberately not in the 55 ms. They run on the side so they can'
 
 5. **The search uses your words, not Moshi's.** The query comes from the ASR transcript of what you said. Moshi asks for a lookup before it starts answering, so its own words wouldn't help.
 
-6. **Everything runs on one big GPU at full precision.** On the local 12 GB card the ASR had to run on the CPU, where it was slower than realtime. On Modal it keeps up easily.
+6. **Everything runs on one big GPU at released precision.** The ASR keeps up easily.
 
 ## The one weak spot
 

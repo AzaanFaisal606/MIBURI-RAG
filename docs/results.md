@@ -42,7 +42,54 @@ documents, so the model can only have got them through retrieval.
   "Who is the CEO of"). It still worked because the test documents are tiny
   and only one mentions a CEO. With real company documents it would fetch the
   wrong page. Fix: wait about 0.5 s for the transcript to catch up before
-  searching, as upstream MoshiRAG does.
+  searching, as upstream MoshiRAG does. *Since done: the query is now taken
+  0.8 s after `<ret>` (`query_delay_s` in `miburi/rag/manager.py`); 0.5 s
+  still missed the last word on Modal. Run 2 below.*
+
+## Run 2 — query delay, current-question query, ASR box (2026-12-10)
+
+Same Modal setup, branch `UI-Edit`. Changed since Run 1: the query is taken
+0.8 s after `<ret>` and holds only the current question (`miburi/rag/manager.py`),
+and the Moshi page has an ASR box under its transcript. 5 calls with a real
+mic, the same two questions in each: 10 lookups.
+
+### What worked
+
+- **Queries: 10 of 10 were the question just asked.** No greeting, no earlier
+  question carried along (Run 1's query was the last 400 characters, so a
+  second question dragged the first one with it). 8 were word-perfect; 2 lost
+  the last word ("…how much the Sparrow cost", "…how much the Sparrow Bike")
+  and still found the right document.
+- **Retrieval: 10 of 10 injected**, the right document every time, search in
+  1–170 ms.
+- **Speech recognition: English throughout** (an earlier session that day, with a 0.5 s
+  delay, wrote a whole question in French). 186 words, no audio lost.
+- **Timing:** 2,978 slices, 60 ms on average, 3 over 80 ms.
+- **ASR box:** showed the words, the query highlighted, and each `<ret>` going
+  from "searching" to "injected".
+
+### Questions and answers
+
+| # | Query (as sent) | Model's answer | Right? |
+|---|---|---|---|
+| 1, 3, 5, 7, 9 | "Can you tell me who the CEO of Bluebird Bikes is?" | Maya Lopez, every time (founded 2019, Portland) | 5 of 5 |
+| 2 | "Can you tell me how much the Sparrow costs?" | "twenty-two dollars… one thousand dollars" | no |
+| 4 | "How much does the Sparrow Bike cost?" | "fifty-five dollars" | no |
+| 6 | "Can you tell me how much the Sparrow cost" | "one-thousand-two-hundred dollars. It's a city e-bike for commuters." | yes |
+| 8 | "Can you tell me how much the Sparrow Bike" | "one thousand two dollars… one thousand two hundred dollars. The Falcon is two thousand four hundred" (and the Robin "six hundred": it is 450) | partly |
+| 10 | "Can you tell me how much the Sparrow Bike costs?" | "one thousand dollars… two thousand dollars" | no |
+
+The document says: "The Sparrow costs 1,200 dollars."
+
+### Issues
+
+- **Numbers come out wrong.** The right document reached the model in all 5
+  price lookups, yet it said 1,200 dollars cleanly only once. Names survive
+  (Maya Lopez 5 of 5); exact figures do not, and small details get
+  embellished ("Bluebird Sports", "scooters", a reworded slogan). Not yet
+  known why. Candidates: the ARC-Encoder compresses the passage to 39–71 rows
+  and may lose exact digits, or the model starts a number before the
+  reference has landed.
 
 ## The 80 ms budget
 
@@ -88,4 +135,4 @@ Some things are deliberately not in the 55 ms. They run on the side so they can'
 
 ## The one weak spot
 
-The search takes a snapshot of the transcript the instant Moshi asks for a lookup. The ASR writes each word down roughly half a second after hearing it, so the end of your question often isn't there yet ("…CEO of Blue"). Waiting about 0.5 s before taking the snapshot, as upstream MoshiRAG does, would fix that.
+The search takes a snapshot of the transcript the instant Moshi asks for a lookup. The ASR writes each word down roughly half a second after hearing it, so the end of your question often isn't there yet ("…CEO of Blue"). Waiting about 0.5 s before taking the snapshot, as upstream MoshiRAG does, would fix that. *(Since done, after Run 1: the snapshot is now taken 0.8 s after the lookup request, and Run 2 got the whole question 10 of 10 times.)*

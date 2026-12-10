@@ -1,9 +1,12 @@
 # Handoff — 2026-12-10
 
-State after the 2026-12-10 session. Two commits on `main`, both pushed:
+State after the 2026-12-10 sessions. Two commits on `main`, both pushed:
 
 - `3c0d415` deps: pin moshi-rag fork, move docs
-- refactor: corpus backend, local launcher
+- `a716a3b` refactor: corpus backend, local launcher
+
+Later the same day, on branch **`UI-Edit`** (section 2b): the ASR box, the
+0.8 s query delay and the current-question query, tested on Modal (Run 2).
 
 ---
 
@@ -20,6 +23,7 @@ Browser ── dashboard + audio WebSocket :8998 ──┐      ┌── iframe
 │ "stt" thread: Kyutai STT 1B → user transcript            │   └──────────────────────────────────────
 │ "rag" thread: BM25 retrieve(transcript) → ARC encode     │
 │   → main loop: update_streaming_sum                      │
+│ /api/asr WebSocket → ASR box on the Moshi page           │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -106,6 +110,34 @@ Verified: conditioner test `OK in 65s`; BM25 from the CLI and via
 
 ---
 
+## 2b. Branch `UI-Edit` (later on 2026-12-10)
+
+1. **ASR box.** A panel under the Moshi page's transcript: the words the ASR
+   heard, the words sent as the query highlighted, and a `⟨ret⟩ #n` tag that
+   goes searching → injected / no result. `miburi/rag/asr_panel.py` (event bus
+   + `/api/asr` WebSocket + the injected `<style>`/`<script>`),
+   `miburi/rag/static/asr_panel.{js,css}`. A separate socket because the
+   minified Moshi bundle throws on unknown `/api/chat` message types. Not in
+   `--minimal-audio-ui`.
+2. **`RetrievalManager`** (`miburi/rag/manager.py`): an `on_event` hook (word,
+   `ret` fired, `ret_done`, reset; a listener that raises is logged once and
+   never reaches the audio loop); the query is taken **0.8 s after `<ret>`**
+   (`query_delay_s`, from `poll()`); the query is the **current question
+   only** — words after the previous query and after the last 1.5 s gap
+   (`pause_s`), max 400 characters; a `<ret>` with no new words is dropped.
+3. **`gest-server.py`**: 7 lines — the bus, `on_event`, the `/api/asr` route,
+   the head injection.
+4. **`tests/test_asr_events.py`**: 8 tests, plain script, no GPU.
+5. **Run 2 on Modal** (`docs/results.md`): 5 calls, 10 lookups. Query = the
+   whole current question 10/10, injected 10/10, ASR English, 60 ms per frame.
+   But the price was spoken right only 1 of 5 times (the CEO 5 of 5).
+
+Verified: `tests/test_asr_events.py` all OK; `node --check` on the JS; the
+panel checked in a browser against a GPU-free harness (layout, mobile, tag
+states) and then live on Modal.
+
+---
+
 ## 3. Structure items
 
 | # | Issue | Status |
@@ -114,7 +146,7 @@ Verified: conditioner test `OK in 65s`; BM25 from the CLI and via
 | 2 | moshi-rag as a loose, hand-patched clone | **Done** (pinned fork) |
 | 3 | The `miburi` conda env has the *upstream* clone pip-installed; only `PYTHONPATH` order picks the fork | Mitigated: both launchers put the repo first on `PYTHONPATH`. A raw `python -m miburi.gest-server` in that env still runs upstream |
 | 4 | `Corpus/` mixes code with data | **Done** |
-| 5 | `gest-server.py` (upstream, 1,309 lines) carries most of the RAG/STT wiring → rebase pain | Open |
+| 5 | `gest-server.py` (upstream, 1,309 lines) carries most of the RAG/STT wiring → rebase pain | Open (the ASR box added 7 lines; its logic lives in `miburi/rag/`) |
 | 6 | Two launchers duplicating flags/env | **Done** (`launch_common.py`) |
 | 7 | RAG tests lived in `MIBURI User` | **Done** |
 | 8 | Unused `allspk_release_*` checkpoints; two `moshika_rag_*.json` differ in 3 fields | Open (minor) |
@@ -125,8 +157,11 @@ Verified: conditioner test `OK in 65s`; BM25 from the CLI and via
 
 - Run `run_local.py setup` + `serve` on a real 48 GB+ GPU; measure peak VRAM
   (also unmeasured on Modal) and pin the README figure.
-- `CLAUDE.md` open work: query snapshot cut off (wait ~0.5 s after `<ret>`),
-  untested corpus questions, `strict=False` checkpoint load, Zoom integration.
+- Find out why spoken numbers come out wrong (Run 2: the Sparrow price right
+  1 of 5 times with the right document injected) before using real price lists.
+- Merge `UI-Edit` into `main`.
+- `CLAUDE.md` open work: ASR drifting into French, untested corpus questions,
+  `strict=False` checkpoint load, Zoom integration.
 - Structure items 5 and 8.
 - Decide whether to delete the originals in `../MIBURI User/scripts/` and the
   old `../moshi-rag` clone.

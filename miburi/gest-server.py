@@ -31,6 +31,7 @@ from .models import loaders, MimiModel, LMModel, LMGen, GestureLMGen, GestureMim
 from .run_gestinference import get_condition_tensors
 from .utils import rotation_conversions as rc
 from .rag import RetrievalManager, load_backend
+from .rag.asr_panel import AsrEventBus, make_asr_ws_handler, asr_panel_head
 
 import time
 import trimesh
@@ -322,10 +323,12 @@ class ServerState:
         # stream for the <ret> token and hands the surrounding context to
         # whatever MIBURI_RAG_BACKEND points at. With no backend configured it
         # records that <ret> fired and retrieves nothing.
+        self.asr_events = AsrEventBus()
         self.rag = RetrievalManager(
             load_backend(),
             rag_token_id=getattr(lm, "rag_token_id", None),
             encoder=self._encode_reference,
+            on_event=self.asr_events.publish,
         )
         log("info", f"rag token id: {self.rag.rag_token_id}")
         self.stt = None          # set by main() when the local ASR is enabled
@@ -1141,7 +1144,9 @@ def main():
         state.warmup()
         app = web.Application()
         app.router.add_get("/api/chat", state.handle_chat)
+        app.router.add_get("/api/asr", make_asr_ws_handler(state.asr_events))
         state.stt = stt
+        state.asr_events.asr_enabled = stt is not None
         if stt is not None:
             # `main()` is synchronous, so the ASR is started from aiohttp's
             # startup hook, which runs inside the event loop that will own it.
@@ -1237,6 +1242,8 @@ def main():
                     injected = base_ui_style
                     if args.minimal_audio_ui:
                         injected += minimal_ui_style
+                    else:
+                        injected += asr_panel_head()
                     html = html.replace("</head>", f"{injected}</head>", 1)
                     return web.Response(
                         text=html, content_type="text/html",

@@ -1,6 +1,8 @@
 # Drop your PDFs in here; retrieve.py indexes whatever it finds.
-# make_demo_docs.py writes a made-up test corpus (bluebird_*.pdf).
+# The made-up Bluebird corpus (bluebird_*.pdf, from make_demo_docs.py) is
+# tracked, so every clone runs the demo on the same documents.
 *
 !.gitignore
 !retrieve.py
 !make_demo_docs.py
+!bluebird_*.pdf

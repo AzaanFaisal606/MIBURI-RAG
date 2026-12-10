@@ -130,13 +130,15 @@ configs/gtdm3_audiotext_ufl_25_embody3dbeatx_allspk.yaml
 
 tests/
 # --- MIBURI RAG additions -------------------------------------------------
+# Upstream ignores tests/ (above); ours are tracked.
+!tests/
 # Corpus documents are the user's own; only the retriever is tracked.
 Corpus/*
 !Corpus/retrieve.py
 !Corpus/.gitignore
 
 # MoshiRAG / ARC weights (28 GB base + derived q8/bf16). Fetched from
-# HuggingFace or produced by MIBURI User/scripts/quantize_*.py.
+# HuggingFace or produced by scripts/local/.
 weights/
 *.safetensors
 

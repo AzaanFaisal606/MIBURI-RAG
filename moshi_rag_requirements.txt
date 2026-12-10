@@ -1,0 +1,2 @@
+# Install with --no-deps (see docs/moshi-fork.md).
+moshi-rag @ git+https://github.com/AzaanFaisal606/moshi-rag.git@a0fbf8f0c2e48f3b22a64cd4c92c26aa8a3dc299#subdirectory=moshi

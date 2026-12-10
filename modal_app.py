@@ -8,10 +8,15 @@ int8 ASR on CPU. Here every model runs as its authors released it:
     Kyutai STT 1B en_fr      bf16, GPU
     Mimi (x2), gesture LM, 3 gesture codecs   as released (fp32 / bf16 / fp32)
 
-Weights live in the Modal Volume `miburi-weights`, fetched there from Hugging
-Face; nothing large is uploaded from this machine. The one gated file, the
-Llama-3.2 tokenizer the ARC encoder uses, is copied from the local HF cache
-instead, so no Hugging Face token is stored on Modal.
+Everything is fetched on Modal; this repo is the only thing uploaded. Weights
+land in the Modal Volume `miburi-weights` straight from Hugging Face, and the
+image pip-installs moshi-rag (its streaming ASR) from a pinned fork, see
+`docs/moshi-fork.md`. The one gated file, the Llama-3.2 tokenizer the ARC encoder
+uses, is fetched with your local Hugging Face token, handed to that one
+function as an ephemeral secret: nothing is stored on Modal, and once the
+tokenizer is on the volume no token is needed again. The documents the
+assistant answers from are the PDFs in `Corpus/`, uploaded with the repo (the
+made-up Bluebird corpus is tracked in git).
 
 Run from this directory, in the `modal` conda env:
 
@@ -37,7 +42,6 @@ from pathlib import Path
 import modal
 
 HERE = Path(__file__).resolve().parent          # MIBURI RAG/
-ROOT = HERE.parent                              # MIBURI-clean/
 
 APP_NAME = "miburi-rag"
 GPU = "RTX-PRO-6000"
@@ -45,7 +49,6 @@ SESSION_TIMEOUT_S = 2 * 60 * 60                 # hard stop for a forgotten sess
 
 VOL = "/vol"
 REPO = "/root/rag"                              # this repo, as uploaded
-MOSHI_RAG = "/root/moshi-rag/moshi"             # upstream moshi package, for its ASR
 RUN = "/root/run"                               # writable copy of REPO the server runs in
 HF_CACHE = f"{VOL}/assets_dep/kyutai_cache"     # same layout as miburi/assets_dep/kyutai_cache
 
@@ -83,14 +86,18 @@ volume = modal.Volume.from_name("miburi-weights", create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.12")
     # libgl/glib for opencv, portaudio for sounddevice: imported, never used.
-    .apt_install("libgl1", "libglib2.0-0", "libportaudio2")
+    # git for pip's git+https install of moshi-rag below.
+    .apt_install("libgl1", "libglib2.0-0", "libportaudio2", "git")
     .pip_install(
         "torch==2.9.0", "torchaudio==2.9.0", "torchvision==0.24.0",
         index_url="https://download.pytorch.org/whl/cu130",
     )
     .pip_install_from_requirements(str(HERE / "modal_requirements.txt"))
+    # moshi-rag for its streaming ASR only, pinned to a fork commit. --no-deps:
+    # its declared deps clash with the pins above (see docs/moshi-fork.md).
+    .pip_install_from_requirements(str(HERE / "moshi_rag_requirements.txt"), extra_options="--no-deps")
     .env({
-        "PYTHONPATH": f"{RUN}:{MOSHI_RAG}:{RUN}/Corpus",
+        "PYTHONPATH": f"{RUN}:{RUN}/Corpus",
         "HF_HUB_CACHE": HF_CACHE,
         "HF_HUB_OFFLINE": "1",
         "MIBURI_RAG_BACKEND": "python:retrieve:retrieve",
@@ -112,10 +119,6 @@ image = (
             "datasets", "datasets/**",
             "assets", "assets/**",
         ],
-    )
-    .add_local_dir(
-        ROOT / "moshi-rag" / "moshi" / "moshi", f"{MOSHI_RAG}/moshi",
-        ignore=["**/__pycache__", "**/__pycache__/**"],
     )
 )
 
@@ -176,27 +179,48 @@ def fetch_weights() -> None:
     print(f"volume filled in {time.time() - t0:.0f} s", flush=True)
 
 
-def _upload_llama_tokenizer() -> None:
-    """Copy the gated Llama-3.2 tokenizer from the local HF cache to the volume.
+@app.function(image=image, volumes={VOL: volume}, cpu=2.0, memory=4096, timeout=600)
+def fetch_llama_tokenizer() -> None:
+    """Put the gated Llama-3.2 tokenizer on the volume, in HF cache layout.
 
-    Kept in HF cache layout (refs/main plus the snapshot), so the server's
-    offline lookup of `meta-llama/Llama-3.2-3B-Instruct` resolves exactly as it
-    does locally. Symlinked snapshot files are uploaded as their targets.
+    Loading it once online writes exactly what the server's offline load reads
+    later, including the `.no_exist` markers for optional files it probes for.
+    Skipped when already there; only then is no token needed.
     """
-    local = ROOT / "miburi" / "assets_dep" / "kyutai_cache" / ("models--" + LLAMA_REPO.replace("/", "--"))
-    commit = (local / "refs" / "main").read_text().strip()
-    remote = "/assets_dep/kyutai_cache/" + local.name
-    with volume.batch_upload(force=True) as batch:
-        batch.put_file(local / "refs" / "main", f"{remote}/refs/main")
-        for f in sorted((local / "snapshots" / commit).iterdir()):
-            batch.put_file(f.resolve(), f"{remote}/snapshots/{commit}/{f.name}")
-        # Cached "this file does not exist" markers; offline, they stop a lookup
-        # of an optional file from being treated as a missing download.
-        no_exist = local / ".no_exist" / commit
-        if no_exist.is_dir():
-            for f in sorted(no_exist.iterdir()):
-                batch.put_file(f, f"{remote}/.no_exist/{commit}/{f.name}")
-    print(f"uploaded {LLAMA_REPO} tokenizer ({commit[:8]})")
+    marker = Path(HF_CACHE) / ("models--" + LLAMA_REPO.replace("/", "--")) / "refs" / "main"
+    if marker.is_file():
+        print(f"{LLAMA_REPO} tokenizer already on the volume", flush=True)
+        return
+    if not os.environ.get("HF_TOKEN"):
+        raise RuntimeError(
+            f"{LLAMA_REPO} is gated and not on the volume yet: accept its license on "
+            "huggingface.co, then `huggingface-cli login` (or set HF_TOKEN) and re-run setup."
+        )
+    os.environ["HF_HUB_OFFLINE"] = "0"   # the image runs offline; this one call may not
+    from huggingface_hub import hf_hub_download
+    from transformers import AutoTokenizer
+
+    hf_hub_download(LLAMA_REPO, "config.json")   # read alongside the tokenizer files
+    tok = AutoTokenizer.from_pretrained(LLAMA_REPO, use_fast=False)
+    volume.commit()
+    print(f"fetched {LLAMA_REPO} tokenizer ({type(tok).__name__})", flush=True)
+
+
+def _local_hf_token() -> str | None:
+    """The token `huggingface-cli login` saved, or $HF_TOKEN; read on this machine."""
+    if os.environ.get("HF_TOKEN"):
+        return os.environ["HF_TOKEN"]
+    default = os.path.expanduser("~/.cache/huggingface")
+    # HF_HOME may point at a cache without a token; fall back to the default
+    # location, where `huggingface-cli login` writes it (as run_rag_demo.sh does).
+    for path in (os.environ.get("HF_TOKEN_PATH"),
+                 os.path.join(os.environ.get("HF_HOME", default), "token"),
+                 os.path.join(default, "token")):
+        if path and os.path.isfile(path):
+            token = Path(path).read_text().strip()
+            if token:
+                return token
+    return None
 
 
 def _safetensors_dtypes(path: str) -> dict[str, int]:
@@ -273,7 +297,10 @@ def check() -> None:
 
 @app.local_entrypoint()
 def setup() -> None:
-    _upload_llama_tokenizer()
+    # Ephemeral: the secret lives only for this call and is never saved on Modal.
+    token = _local_hf_token()
+    secrets = [modal.Secret.from_dict({"HF_TOKEN": token})] if token else []
+    fetch_llama_tokenizer.with_options(secrets=secrets).remote()
     fetch_weights.remote()
     check.remote()
 

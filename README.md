@@ -6,7 +6,7 @@ swaps the frozen Moshi 7B front-end for
 gestures to a reply grounded in retrieved text instead of one the model made up.
 
 The gesture stack is untouched. Only the language model underneath it changed.
-Results: [`results.md`](results.md).
+Results: [`docs/results.md`](docs/results.md).
 
 ## What's different from MIBURI
 
@@ -28,7 +28,10 @@ Files changed: `conditioners/{base,arc_encoder}.py`, `models/{lm,loaders}.py`,
 ## Running it (Modal)
 
 Runs on one Modal RTX PRO 6000 (96 GB), every model at its released precision.
-Weights are fetched from Hugging Face straight into a Modal volume.
+Nothing is downloaded locally: weights go from Hugging Face straight into a
+Modal volume, and the image installs
+[moshi-rag](https://github.com/kyutai-labs/moshi-rag) (for its streaming ASR)
+from a pinned fork itself.
 
 **Requirements**
 
@@ -36,22 +39,12 @@ Weights are fetched from Hugging Face straight into a Modal volume.
   env: `pip install modal && modal setup`.
 - Hugging Face access to the gated
   [Llama-3.2-3B-Instruct](https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct)
-  (only its tokenizer is used) and `huggingface-cli login`.
-- This layout, with `moshi-rag` patched as in [`patches/README.md`](patches/README.md)
-  (its streaming ASR is used):
+  (only its tokenizer is used) and `huggingface-cli login` (or `HF_TOKEN`).
+  `setup` hands the token to Modal for that one download only; it is not
+  stored there.
+- This repo: `git clone https://github.com/AzaanFaisal606/MIBURI-RAG.git`
 
-  ```bash
-  mkdir -p ~/MIBURI && cd ~/MIBURI
-  git clone https://github.com/kyutai-labs/moshi-rag.git
-  git clone https://github.com/AzaanFaisal606/MIBURI-RAG.git "MIBURI RAG"
-  HF_HUB_CACHE=miburi/assets_dep/kyutai_cache huggingface-cli download \
-      meta-llama/Llama-3.2-3B-Instruct config.json generation_config.json \
-      special_tokens_map.json tokenizer_config.json tokenizer.json
-  ```
-
-  The tokenizer is copied from that cache to Modal, so no HF token is stored there.
-
-**Run** (from `MIBURI RAG/`)
+**Run** (from the repo root)
 
 ```bash
 modal run modal_app.py::setup                 # once: fill the volume, check the image (CPU only)
@@ -65,13 +58,15 @@ Sessions are capped at 2 h.
 
 `Corpus/make_demo_docs.py` writes three PDFs about an invented company
 (Bluebird Bikes), so any fact the avatar says must have come through retrieval.
-For your own documents, drop PDFs into `Corpus/` and run
-`python Corpus/retrieve.py --rebuild`.
+They are tracked in git, so every clone runs the demo on the same documents.
+For your own documents, drop PDFs into `Corpus/`; they are uploaded with the repo.
 
 ## Docs
 
-- [`results.md`](results.md): test results
-- [`patches/README.md`](patches/README.md): the two `moshi-rag` patches
+- [`docs/results.md`](docs/results.md): test results
+- [`docs/moshi-fork.md`](docs/moshi-fork.md): the pinned `moshi-rag` fork (streaming ASR) and how to update it
+- [`docs/local_inference.md`](docs/local_inference.md): running on a 12 GB card; weight prep in `scripts/local/`
+- `tests/test_rag_conditioners.py`: the conditioner check (`--device cpu --skip-weights`, ~70 s, no weights)
 - [`README.upstream.md`](README.upstream.md): upstream's README (training, datasets, citation)
 
 ## Licensing

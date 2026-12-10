@@ -1,7 +1,7 @@
 # Local inference — fitting it on one card
 
 How the demo runs on this machine, what each part costs, and where it ran out
-of room. The project now runs on Modal (see [`README.md`](README.md)); this
+of room. The project now runs on Modal (see [`README.md`](../README.md)); this
 page is the reference for running locally anyway.
 
 ## Hardware
@@ -16,8 +16,8 @@ page is the reference for running locally anyway.
 
 | component | form | where | cost |
 | --- | --- | --- | --- |
-| MoshiRAG LM | **int8** (`model.q8.safetensors`, from `MIBURI User/scripts/quantize_moshi_q8.py`) | GPU | 8.04 GB on disk; 7.5 GiB VRAM loaded, 9.0 GiB peak; 26 ms/step |
-| ARC-Encoder | **bf16** (`model.bf16.safetensors`, from `MIBURI User/scripts/cast_arc_bf16.py`) | CPU | 6.05 GB; ~0.2–1 s per reference |
+| MoshiRAG LM | **int8** (`model.q8.safetensors`, from `scripts/local/quantize_moshi_q8.py`) | GPU | 8.04 GB on disk; 7.5 GiB VRAM loaded, 9.0 GiB peak; 26 ms/step |
+| ARC-Encoder | **bf16** (`model.bf16.safetensors`, from `scripts/local/cast_arc_bf16.py`) | CPU | 6.05 GB; ~0.2–1 s per reference |
 | Mimi + gesture LM + 3 codecs | released checkpoints | GPU | ~3 GB peak VRAM (measured in the offline pipeline) |
 | streaming ASR (stt-1b-en_fr) | **int8** Linear weights, the rest fp32 (`miburi/rag/stt_int8.py`; `--stt-bf16` turns it off) | CPU | 2.0 GB on disk (bf16); 48 ms of CPU per 80 ms frame (bf16: 91 ms) |
 | the ASR's own Mimi (32 codebooks) | — | CPU | ~17 ms per frame, included in the ASR figure |

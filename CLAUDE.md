@@ -17,7 +17,7 @@ Two published systems do most of the work, and this repo joins them:
 
 **Where it is today:** works end to end on Modal (one RTX PRO 6000, released
 precision): a browser page for the voice conversation plus a Viser 3D viewer
-for the avatar. Run 1 (2026-11-26, `results.md`): retrieval and ASR 5/5,
+for the avatar. Run 1 (2026-11-26, `docs/results.md`): retrieval and ASR 5/5,
 ~55 ms per 80 ms frame. Zoom integration (virtual camera + mic) is not built.
 
 ## The original MIBURI
@@ -67,7 +67,7 @@ gesturing to the grounded reply for free.
 
 | file | change | why |
 | --- | --- | --- |
-| `miburi/conditioners/arc_encoder.py` | new — ARC-Encoder conditioner, ported from moshi-rag with `patches/arc_encoder.patch` | turns retrieved text into the per-step tensor the LM sums in; runs without xformers (pure-torch SDPA + block-diagonal masks) |
+| `miburi/conditioners/arc_encoder.py` | new — ARC-Encoder conditioner, ported from moshi-rag with the fork's `arc_encoder` commit (`docs/moshi-fork.md`) | turns retrieved text into the per-step tensor the LM sums in; runs without xformers (pure-torch SDPA + block-diagonal masks) |
 | `miburi/conditioners/base.py` | `streaming_sum` fuse method + `get_streaming_sum`; conditions masked before fusing; output projection honours its own dtype; conditioners keep their own device | lets a reference arrive mid-stream |
 | `miburi/models/lm.py` | `rag_token_id`; `forward_text` takes pre-embedded input + a per-step streaming sum; `LMGen` owns prepend/streaming-sum buffers (moved to the LM's device), `update_streaming_sum`, and re-primes the speaker prompt after every reset; the first text token after every reset is forced to padding | MoshiRAG's generation loop, ported into MIBURI's LM; a sampled step-0 token (near-uniform logits) sends Moshi into an endless monologue |
 | `miburi/models/loaders.py` | `arc_encoder`/`multi_arc_encoder` types, `streaming_sum` fuser, non-strict load + `load_weights` pass, conditioners returned to their pinned device after loading, `get_rag_lm_kwargs()` | the ARC weights ship separately from the Moshi checkpoint |
@@ -77,7 +77,7 @@ gesturing to the grounded reply for free.
 | `miburi/run_gestinference.py` | recognises the MoshiRAG conditioner set | |
 | `Corpus/retrieve.py` | new — BM25 over the PDFs in `Corpus/` | the reference backend: the "company documents" |
 | `Corpus/make_demo_docs.py` | new — writes a made-up company corpus | verifiable test data (below) |
-| `modal_app.py`, `modal_requirements.txt`, `configs/moshika_rag_bf16.json` | new — the demo on a Modal RTX PRO 6000 at released precision (bf16 LM, fp32 ARC under bf16 autocast, bf16 ASR, all on GPU) | |
+| `modal_app.py`, `modal_requirements.txt`, `moshi_rag_requirements.txt`, `configs/moshika_rag_bf16.json` | new — the demo on a Modal RTX PRO 6000 at released precision (bf16 LM, fp32 ARC under bf16 autocast, bf16 ASR, all on GPU) | |
 
 Everything else is upstream byte-for-byte. **Don't edit upstream files outside
 this table** — a small diff is what keeps rebasing on upstream possible.
@@ -107,7 +107,7 @@ Placement: everything is on the GPU (bf16 LM and ASR, fp32 ARC under bf16
 autocast) except the SMPL-X viewer.
 
 **Local inference** (12 GB card, int8, `run_rag_demo.sh`): see
-[`local_inference.md`](local_inference.md).
+[`docs/local_inference.md`](docs/local_inference.md).
 
 ## Layout
 
@@ -116,18 +116,25 @@ MIBURI-clean/
 ├── miburi/          upstream clone @ 2a32e03 — READ-ONLY, never patch
 │   ├── assets_dep/      SMPL-X, y_bot, demo static, kyutai_cache (HF cache for the demo)
 │   └── experiments/     released gesture checkpoints
-├── moshi-rag/       kyutai-labs/moshi-rag + our two patches — used for its streaming ASR only
+├── moshi-rag/       old patched clone of kyutai-labs/moshi-rag — LOCAL runs only (superseded by the fork, `docs/moshi-fork.md`)
 ├── MIBURI User/     sibling repo: offline pipeline
 └── MIBURI RAG/      ← this repo
     ├── assets_dep/, experiments/   symlinks into ../miburi/
-    ├── Corpus/                      the documents the assistant knows about
-    ├── patches/                     the moshi-rag patches (see patches/README.md)
-    ├── modal_app.py                 the Modal deployment (setup / check / serve / session)
-    └── results.md                   test results
+    ├── Corpus/                      the documents the assistant knows about (Bluebird PDFs tracked)
+    ├── tests/                       test_rag_conditioners.py (the conditioner check)
+    ├── scripts/local/               weight prep for the 12 GB local path (q8 / bf16 casts, STT download)
+    ├── docs/                        results.md, moshi-fork.md (the pinned moshi-rag fork), local_inference.md,
+    │                                handoff.md, architecture deck (.pptx)
+    ├── moshi_rag_requirements.txt   the moshi-rag pin; install with --no-deps
+    └── modal_app.py                 the Modal deployment (setup / check / serve / session)
 ```
 
-`miburi/assets_dep/kyutai_cache` is the one sanctioned write into the clone:
-`modal_app.py` copies the gated Llama tokenizer from there.
+The siblings (`../miburi`, `../moshi-rag`, `../weights`) are only needed for
+**local** runs. Modal needs nothing but this repo: weights go from HF straight
+to the volume, the image pip-installs moshi-rag from the pinned fork
+(`docs/moshi-fork.md`), and the Bluebird PDFs are tracked in `Corpus/`.
+`miburi/assets_dep/kyutai_cache` is the one sanctioned write into the clone
+(local HF cache).
 
 ## Running it
 
@@ -137,13 +144,16 @@ modal run modal_app.py::serve   # prints the URLs; Ctrl-C ends it; 2 h cap
 ```
 
 The image pins torch 2.9.0+cu130 plus `modal_requirements.txt`. No HF token is
-stored on Modal. Retrieval backend: `MIBURI_RAG_BACKEND` — `python:module:func`,
+stored on Modal: `setup` passes the local one (`HF_TOKEN`, or the file
+`huggingface-cli login` wrote) as an ephemeral secret to the one function that
+fetches the gated Llama tokenizer, which uses it only if the tokenizer is not on
+the volume yet. Retrieval backend: `MIBURI_RAG_BACKEND` — `python:module:func`,
 `cmd:...`, or unset for a null backend that only logs `<ret>`.
 
 **Before touching the conditioner path**, run the no-weights check (~70 s):
 
 ```bash
-python "../MIBURI User/scripts/test_rag_conditioners.py" --device cpu --skip-weights
+python tests/test_rag_conditioners.py --device cpu --skip-weights
 ```
 
 ## The test corpus

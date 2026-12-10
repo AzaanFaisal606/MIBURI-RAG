@@ -5,8 +5,8 @@
 
 The model signals that it wants external knowledge by emitting a single text
 token (`rag_token_id`, 4 in the released checkpoint). Everything downstream of
-that signal -- what to search, how, and where -- is deliberately outside this
-package: a backend is just text in, text out.
+that signal -- what to search, how, and where -- is pluggable: a backend is just
+text in, text out. `backends/bm25.py` is the reference one (BM25 over `Corpus/`).
 
     from .rag import RetrievalManager, load_backend
 

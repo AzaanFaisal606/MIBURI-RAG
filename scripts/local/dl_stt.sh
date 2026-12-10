@@ -4,7 +4,7 @@ set -uo pipefail
 REPO=kyutai/stt-1b-en_fr-candle
 HF="${HF_CLI:-huggingface-cli}"
 # The STT is loaded through moshi-rag's loaders, which use the default HF cache.
-# `run_rag_demo.sh` points HF_HUB_CACHE at the clone's kyutai_cache, so that is
+# The old local launcher (run_rag_demo.sh) pointed HF_HUB_CACHE at the clone's kyutai_cache, so that is
 # where it has to land -- anywhere else and the server silently refetches.
 # scripts/local/ -> this repo -> the folder holding it and the miburi clone.
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"

@@ -1,8 +1,12 @@
 # Local inference — fitting it on one card
 
 How the demo runs on this machine, what each part costs, and where it ran out
-of room. The project now runs on Modal (see [`README.md`](../README.md)); this
-page is the reference for running locally anyway.
+of room. **Historical:** this 12 GB int8 path is no longer supported. The project runs
+on Modal, or locally at full precision on a 48 GB+ GPU with `run_local.py` (see
+[`README.md`](../README.md)). The int8 launcher `run_rag_demo.sh` has been
+removed; recover it with `git show 3c0d415:run_rag_demo.sh`. It put
+`../moshi-rag/moshi` and `Corpus/` on `PYTHONPATH`; the retriever is now
+`python:miburi.rag.backends.bm25:retrieve`.
 
 ## Hardware
 

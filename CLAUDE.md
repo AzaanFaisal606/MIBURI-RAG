@@ -18,7 +18,9 @@ Two published systems do most of the work, and this repo joins them:
 **Where it is today:** works end to end on Modal (one RTX PRO 6000, released
 precision): a browser page for the voice conversation plus a Viser 3D viewer
 for the avatar. Run 1 (2026-11-26, `docs/results.md`): retrieval and ASR 5/5,
-~55 ms per 80 ms frame. Zoom integration (virtual camera + mic) is not built.
+~55 ms per 80 ms frame. The same setup runs locally on a 48 GB+ GPU via
+`run_local.py` (not yet run on real hardware). Zoom integration (virtual camera
++ mic) is not built.
 
 ## The original MIBURI
 
@@ -75,8 +77,9 @@ gesturing to the grounded reply for free.
 | `miburi/gest-server.py` | retrieval + streaming ASR wired into the audio loop; ASR loop ends with the connection; per-call ASR totals logged; connections wait for the ASR to be ready; `MIBURI_MOTION_UI_URL` overrides the viewer iframe URL | the query is built from what the *user* said; behind a tunnel the viewer has its own https URL |
 | `miburi/motion_vis_server.py` | SMPL-X on CPU by default (`MIBURI_VIS_DEVICE`), 1 torch thread (`MIBURI_VIS_THREADS`) | keeps the viewer off the GPU; the default thread pool spun ~2 cores away from the ASR |
 | `miburi/run_gestinference.py` | recognises the MoshiRAG conditioner set | |
-| `Corpus/retrieve.py` | new — BM25 over the PDFs in `Corpus/` | the reference backend: the "company documents" |
-| `Corpus/make_demo_docs.py` | new — writes a made-up company corpus | verifiable test data (below) |
+| `miburi/rag/backends/bm25.py` | new — BM25 over the PDFs in `Corpus/` (`MIBURI_CORPUS_DIR` overrides) | the reference backend: the "company documents" |
+| `scripts/make_demo_docs.py` | new — writes a made-up company corpus into `Corpus/` | verifiable test data (below) |
+| `launch_common.py`, `run_local.py` | new — weights, server flags and env shared by both launchers; local launcher (48 GB+ GPU) | one definition, so Modal and local cannot drift |
 | `modal_app.py`, `modal_requirements.txt`, `moshi_rag_requirements.txt`, `configs/moshika_rag_bf16.json` | new — the demo on a Modal RTX PRO 6000 at released precision (bf16 LM, fp32 ARC under bf16 autocast, bf16 ASR, all on GPU) | |
 
 Everything else is upstream byte-for-byte. **Don't edit upstream files outside
@@ -106,8 +109,9 @@ mic ──► gest-server (asyncio, 80 ms frames, ~55 ms spent on Modal)
 Placement: everything is on the GPU (bf16 LM and ASR, fp32 ARC under bf16
 autocast) except the SMPL-X viewer.
 
-**Local inference** (12 GB card, int8, `run_rag_demo.sh`): see
-[`docs/local_inference.md`](docs/local_inference.md).
+**Local, same setup as Modal** (48 GB+ GPU): `python run_local.py setup|serve`,
+see README "Running it (local)". The old 12 GB int8 path is not supported
+(historical notes: [`docs/local_inference.md`](docs/local_inference.md)).
 
 ## Layout
 
@@ -116,21 +120,25 @@ MIBURI-clean/
 ├── miburi/          upstream clone @ 2a32e03 — READ-ONLY, never patch
 │   ├── assets_dep/      SMPL-X, y_bot, demo static, kyutai_cache (HF cache for the demo)
 │   └── experiments/     released gesture checkpoints
-├── moshi-rag/       old patched clone of kyutai-labs/moshi-rag — LOCAL runs only (superseded by the fork, `docs/moshi-fork.md`)
+├── moshi-rag/       old patched clone of kyutai-labs/moshi-rag — only the 12 GB int8 scripts use it (superseded by the fork, `docs/moshi-fork.md`)
 ├── MIBURI User/     sibling repo: offline pipeline
 └── MIBURI RAG/      ← this repo
-    ├── assets_dep/, experiments/   symlinks into ../miburi/
-    ├── Corpus/                      the documents the assistant knows about (Bluebird PDFs tracked)
+    ├── assets_dep/, experiments/   weights (untracked); on this machine symlinks into ../miburi/
+    ├── Corpus/                      data only: the documents the assistant knows about (Bluebird PDFs tracked)
     ├── tests/                       test_rag_conditioners.py (the conditioner check)
-    ├── scripts/local/               weight prep for the 12 GB local path (q8 / bf16 casts, STT download)
+    ├── scripts/                     upstream, plus make_demo_docs.py and local/ (weight prep for the old 12 GB int8 path)
     ├── docs/                        results.md, moshi-fork.md (the pinned moshi-rag fork), local_inference.md,
     │                                handoff.md, architecture deck (.pptx)
     ├── moshi_rag_requirements.txt   the moshi-rag pin; install with --no-deps
+    ├── launch_common.py             weights, flags, env shared by the two launchers
+    ├── run_local.py                 local launcher (setup / check / serve), 48 GB+ GPU
     └── modal_app.py                 the Modal deployment (setup / check / serve / session)
 ```
 
 The siblings (`../miburi`, `../moshi-rag`, `../weights`) are only needed for
-**local** runs. Modal needs nothing but this repo: weights go from HF straight
+the old 12 GB int8 scripts and `MIBURI User`. Neither launcher needs them:
+`run_local.py setup` downloads into this repo's `assets_dep/` and `experiments/`
+(upstream's layout), and Modal needs nothing but this repo: weights go from HF straight
 to the volume, the image pip-installs moshi-rag from the pinned fork
 (`docs/moshi-fork.md`), and the Bluebird PDFs are tracked in `Corpus/`.
 `miburi/assets_dep/kyutai_cache` is the one sanctioned write into the clone
@@ -141,7 +149,11 @@ to the volume, the image pip-installs moshi-rag from the pinned fork
 ```bash
 modal run modal_app.py::setup   # once (conda env `modal`, modal-client; NOT `conda install modal`)
 modal run modal_app.py::serve   # prints the URLs; Ctrl-C ends it; 2 h cap
+python run_local.py setup        # local, 48 GB+ GPU: download ~31 GB, then check
+python run_local.py serve        # http://localhost:8998
 ```
+
+Weights, server flags and env live once in `launch_common.py`; change them there.
 
 The image pins torch 2.9.0+cu130 plus `modal_requirements.txt`. No HF token is
 stored on Modal: `setup` passes the local one (`HF_TOKEN`, or the file
@@ -158,10 +170,10 @@ python tests/test_rag_conditioners.py --device cpu --skip-weights
 
 ## The test corpus
 
-`Corpus/make_demo_docs.py` writes three PDFs about **Bluebird Bikes**, an
+`scripts/make_demo_docs.py` writes three PDFs about **Bluebird Bikes**, an
 invented e-bike company. Every fact is made up, so if the avatar says one, it
-came through retrieval. Regenerate with `python Corpus/make_demo_docs.py &&
-python Corpus/retrieve.py --rebuild`. Questions to ask out loud:
+came through retrieval. Regenerate with `python scripts/make_demo_docs.py &&
+python -m miburi.rag.backends.bm25 --rebuild`. Questions to ask out loud:
 
 | ask | answer in the docs |
 | --- | --- |
@@ -173,7 +185,7 @@ python Corpus/retrieve.py --rebuild`. Questions to ask out loud:
 | When is the launch event? | June 12, Portland waterfront |
 | How long is the battery warranty? | 1 year (frame: 3 years) |
 
-Test BM25 alone without the model: `python Corpus/retrieve.py "who is the CEO"`.
+Test BM25 alone without the model: `python -m miburi.rag.backends.bm25 "who is the CEO"`.
 For a real deployment, drop the company's PDFs into `Corpus/` instead.
 
 ## Open work

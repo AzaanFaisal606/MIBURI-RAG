@@ -1,14 +1,13 @@
 # Handoff — 2026-12-10
 
-Two parts: (1) an analysis of the architecture and project structure, (2) the
-changes made after it. **Nothing below is committed yet** — see
-[Uncommitted state](#uncommitted-state).
+State after the 2026-12-10 session. Two commits on `main`, both pushed:
+
+- `3c0d415` deps: pin moshi-rag fork, move docs
+- refactor: corpus backend, local launcher
 
 ---
 
-## 1. Architecture analysis
-
-### Runtime
+## 1. Architecture (current)
 
 ```
 Browser ── dashboard + audio WebSocket :8998 ──┐      ┌── iframe: Viser avatar :8081
@@ -24,151 +23,110 @@ Browser ── dashboard + audio WebSocket :8998 ──┐      ┌── iframe
 └──────────────────────────────────────────────────────────┘
 ```
 
-One Python process except the viewer. On Modal everything model-side is on the
-GPU; locally (12 GB card) the ASR and ARC encoder run on CPU.
+Everything model-side on the GPU at released precision (bf16 LM + ASR, fp32
+ARC under bf16 autocast); only the viewer is on CPU.
 
-### Where each model lives
+**Two launchers, one definition.** `launch_common.py` holds the weights list,
+server flags, server env, the download steps and the no-GPU check.
 
-| Model | Code | Weights — local | Weights — Modal (Volume `miburi-weights`) |
-|---|---|---|---|
-| **MoshiRAG LM** 7.7B | `miburi/models/lm.py`, `loaders.py` | `../weights/moshika-rag-pytorch-bf16/model.q8.safetensors` (8.0 GB int8 — the dir name says bf16) | `/vol/assets_dep/kyutai_cache/…moshika-rag…/model.safetensors` (15.4 GB bf16) |
-| **ARC-Encoder** 3B | `miburi/conditioners/arc_encoder.py` | `../weights/ARC4_Encoder_Llama/model.bf16.safetensors` (6 GB), via `ARC_ENCODER_WEIGHTS` | same HF cache, fp32 (12.1 GB) |
-| Llama-3.2 tokenizer (gated, for ARC) | transformers | `../miburi/assets_dep/kyutai_cache/models--meta-llama--…` | same HF cache |
-| **Mimi audio codec** + text tokenizer | `miburi/models/compression.py` | `kyutai_cache/models--kyutai--moshiko-pytorch-bf16` (368 MB) | same HF cache |
-| **Kyutai STT 1B** (ASR) | `moshi-rag`'s `moshi/stt/local_stt.py` + ours: `miburi/rag/stt_worker.py`, `stt_int8.py` | `kyutai_cache/models--kyutai--stt-1b-en_fr-candle` (2.3 GB, has its own Mimi copy) | same HF cache |
-| **Gesture LM** | `miburi/models/gesture_lm.py` | `../miburi/experiments/demoexp_release_gtdm3_goodspk/last_6500.safetensors` (590 MB) + idle slices + speaker map | `/vol/experiments/…` |
-| **3 gesture codecs** (upper+hands, lower+trans, face) | `miburi/models/gesture_codec.py`; arch in `configs/mimi_causalrvq_*.yaml` | `../miburi/experiments/demoexp_release_{upper,lower,face}codec/last_*.safetensors` (~270 MB) | `/vol/experiments/…` |
-| SMPL-X, Mixamo y_bot, demo web page | `motion_vis_server.py`, `utils/` | `../miburi/assets_dep/{smplx_2020,mixamo_characters_release,demo-static}` | `/vol/assets_dep/…` |
+| | `modal_app.py` | `run_local.py` |
+|---|---|---|
+| Hardware | Modal RTX PRO 6000 (96 GB) | own NVIDIA GPU, 48 GB+ (est. ~35 GB used, not measured) |
+| Weights | Volume `miburi-weights` (`/vol/assets_dep/kyutai_cache`, `/vol/experiments`) | the repo's `assets_dep/kyutai_cache`, `assets_dep/`, `experiments/` |
+| Commands | `setup` / `check` / `serve` / `session` | `setup` / `check` / `serve [-- flags]` |
+| Status | verified (`setup` + `check` passed after the refactor) | `--help`, `serve --dry-run`, offline `check` tested; never run on a 48 GB card |
 
-How paths resolve:
-- Gesture checkpoint paths come from the gesture LM's `config.yaml`
-  (`experiments/demoexp_release_uppercodec/last_180.safetensors` …) and are
-  **relative to the working directory**. Hence `run_rag_demo.sh` does
-  `cd "$RAG"`, `MIBURI RAG/{experiments,assets_dep}/` are symlinks into
-  `../miburi/`, and Modal builds `/root/run` with the same two symlinks onto
-  the volume.
-- MIBURI's loaders hardcode `cache_dir="./assets_dep/kyutai_cache"`
-  (`loaders.py:385`). The STT and the Llama tokenizer use the default HF cache,
-  so `run_rag_demo.sh` points `HF_HUB_CACHE` at that same folder.
+Both use upstream MIBURI's layout: the loaders hardcode
+`./assets_dep/kyutai_cache` and the gesture config's checkpoint paths are
+relative to the working directory, so the server runs from the repo root (Modal:
+a copy at `/root/run` with `assets_dep`/`experiments` symlinked to the volume).
 
-### Why moshi-rag is a whole clone
+**moshi-rag** (streaming ASR only) is a pip dependency pinned to the fork
+`AzaanFaisal606/moshi-rag@a0fbf8f` (`moshi_rag_requirements.txt`, always
+`--no-deps`). Details and update steps: `docs/moshi-fork.md`.
 
-Used **only for the streaming ASR**. Kyutai's `stt-1b-en_fr` needs
-`extra_heads` and a depformer-free path, which MIBURI's older Moshi fork lacks;
-porting means editing `LMGen.step`, which the main path runs every frame. The
-packages are named differently (`miburi` vs `moshi`), so both load in one
-process. The clone is 9.5 MB and only `moshi/moshi` is used.
+**Retrieval** backend: `MIBURI_RAG_BACKEND=python:miburi.rag.backends.bm25:retrieve`,
+BM25 over `Corpus/` (`MIBURI_CORPUS_DIR` overrides).
 
-Verified: `import moshi.stt` loads neither `moshi.conditioners.arc_encoder` nor
-xformers, so **`arc_encoder.patch` is not needed for the ASR** — only
-`moshi_stt_init.patch` (lazy `gradium` import) is. The clone sits at upstream
-`8c6dfc1` ("Initial commit", still upstream HEAD as of today).
+---
 
-### Structure improvements identified (most value first)
+## 2. Done this session
+
+### In scope
+
+1. **Weights question.** The scattered local weights (`../weights` 13.2 GB,
+   STT 2.3 GB in `../miburi/assets_dep/kyutai_cache`) do not affect Modal.
+   Modal's layout already matches upstream. Decision: **leave local weights as
+   they are** — nothing deleted.
+2. **moshi-rag as a proper dependency** (`3c0d415`).
+   - Upstream at `8c6dfc1` is not pip-installable (hatchling rejects
+     `readme = "../README.md"`), and its deps clash with ours.
+   - Forked to `AzaanFaisal606/moshi-rag`, branch `miburi-rag` (`main` =
+     untouched upstream mirror). Three commits: `df2ea22` lazy gradium import,
+     `a5ce4d6` arc_encoder (optional xformers, int8, local weights), `a0fbf8f`
+     packaging (distribution `moshi-rag`, readme line removed, wheel package
+     `moshi`). The `moshi` package is byte-identical to Run 1's patched clone.
+   - `modal_app.py` pip-installs it with `--no-deps`; `patches/` deleted.
+   - New `docs/moshi-fork.md`.
+3. **`docs/` folder** (`3c0d415`): `results.md`, `local_inference.md`,
+   `handoff.md`, `moshi-fork.md`, `MIBURI-RAG-architecture.pptx`; all links updated.
+4. Earlier uncommitted work from the previous handoff went into `3c0d415`
+   too: Modal independent of local files, Bluebird PDFs tracked,
+   `tests/test_rag_conditioners.py`, `scripts/local/`.
+5. **`Corpus/` is data only** (second commit). `Corpus/retrieve.py` →
+   `miburi/rag/backends/bm25.py`; `Corpus/make_demo_docs.py` →
+   `scripts/make_demo_docs.py`; both honour `MIBURI_CORPUS_DIR`. `Corpus/` no
+   longer goes on `PYTHONPATH`. Both `.gitignore`s updated.
+6. **One launcher definition** (second commit). `run_rag_demo.sh` (the 12 GB
+   int8 launcher) deleted; recover with `git show 3c0d415:run_rag_demo.sh`.
+   `docs/local_inference.md` marked historical.
+7. **Local launcher** (second commit): `launch_common.py` + `run_local.py`;
+   `modal_app.py` refactored onto `launch_common.py`. README "Running it
+   (local)": hardware, install (same pins as the Modal image), run steps.
+8. Docs updated throughout: `README.md`, `CLAUDE.md`, `docs/moshi-fork.md`,
+   `docs/local_inference.md`, comments in `loaders.py`, the test and
+   `scripts/local/`.
+
+Verified: conditioner test `OK in 65s`; BM25 from the CLI and via
+`load_backend`; `make_demo_docs.py` into a scratch `MIBURI_CORPUS_DIR`;
+`modal run modal_app.py::setup` and `::check` passed after the refactor.
+
+### Out of scope (outside this repo)
+
+- **GitHub:** created the fork `AzaanFaisal606/moshi-rag` and pushed branch
+  `miburi-rag` (3 commits).
+- **Modal:** several CPU-only `setup` / `check` runs (image rebuilt; the
+  volume was already full, nothing re-downloaded). No GPU session was run.
+- **Local cache incident:** the first version of the local `check` was not
+  strictly offline and started downloading the 15 GB MoshiRAG checkpoint into
+  `../miburi/assets_dep/kyutai_cache`. Stopped at 1.3 GB and the partial files
+  deleted (cache back to 2.6 GB). `check` now uses `local_files_only=True`.
+- Siblings untouched: `../weights`, `../moshi-rag`, `../miburi`,
+  `../MIBURI User` (its `scripts/` originals still there).
+
+---
+
+## 3. Structure items
 
 | # | Issue | Status |
 |---|---|---|
-| 1 | Weights scattered over `../weights/`, `../miburi/assets_dep/kyutai_cache` (2.7 GB inside the "read-only" clone) and `../miburi/experiments/`; `weights/moshika-rag-pytorch-bf16/` holds only q8. Fix: one weights root mirroring the Modal volume, `assets_dep/kyutai_cache` kept as a symlink for the hardcoded path. | Open (local only; Modal no longer needs any of it) |
-| 2 | moshi-rag as a loose, hand-patched clone with no pinned commit. | **Done**: pinned fork installed with pip, `patches/` removed (see `moshi-fork.md`). Local still uses `../moshi-rag`. |
-| 3 | The `miburi` env has the *upstream* clone pip-installed; only `PYTHONPATH` order selects the fork, so `python -m miburi.gest-server` without the launcher silently runs upstream (no RAG). Fix: separate env with the fork installed editable, or a `miburi.__file__` check in the launcher. | Open |
-| 4 | `Corpus/` mixes code (`retrieve.py`) with data (PDFs, `.bm25_cache.json`). Move the retriever to e.g. `miburi/rag/backends/bm25.py`. | Open |
-| 5 | `gest-server.py` (1,309 lines, upstream) carries most of the RAG/STT wiring → rebase pain. Move setup into `miburi/rag/` helpers, leave hook lines. | Open |
-| 6 | `run_rag_demo.sh` and `modal_app.py` duplicate server flags/env; will drift. One shared definition. | Open |
-| 7 | RAG tests lived in the sibling `MIBURI User` repo; upstream ignores `tests/`. | **Done** |
-| 8 | Unused `allspk_release_*` checkpoints (~860 MB) symlinked; the two `moshika_rag_*.json` differ in 3 fields; patches README had no upstream SHA. | SHA **done**; rest open |
-
-Leave the upstream training code (`scripts/trainers`, `datasets/`, training
-configs) alone: byte-for-byte upstream is what keeps rebasing possible.
+| 1 | Weights scattered over `../weights/`, `../miburi/assets_dep/kyutai_cache`, `../miburi/experiments/` | Won't fix (local only; neither launcher needs them) |
+| 2 | moshi-rag as a loose, hand-patched clone | **Done** (pinned fork) |
+| 3 | The `miburi` conda env has the *upstream* clone pip-installed; only `PYTHONPATH` order picks the fork | Mitigated: both launchers put the repo first on `PYTHONPATH`. A raw `python -m miburi.gest-server` in that env still runs upstream |
+| 4 | `Corpus/` mixes code with data | **Done** |
+| 5 | `gest-server.py` (upstream, 1,309 lines) carries most of the RAG/STT wiring → rebase pain | Open |
+| 6 | Two launchers duplicating flags/env | **Done** (`launch_common.py`) |
+| 7 | RAG tests lived in `MIBURI User` | **Done** |
+| 8 | Unused `allspk_release_*` checkpoints; two `moshika_rag_*.json` differ in 3 fields | Open (minor) |
 
 ---
 
-## 2. Changes made
+## 4. Next steps
 
-### a. Modal no longer depends on anything local (`modal_app.py`)
-
-Only this repo is uploaded; nothing has to be downloaded locally first.
-
-1. **moshi-rag cloned in the image.** `git clone` at pinned
-   `MOSHI_RAG_COMMIT = 8c6dfc1…`, then `patches/arc_encoder.patch` and
-   `patches/moshi_stt_init.patch` applied. The upload of `../moshi-rag` is gone.
-   Both patches are applied (only the STT one is required) so the result is
-   byte-identical to the clone Run 1 used — verified with `diff -r` on a fresh
-   patched clone.
-2. **Llama tokenizer fetched on Modal.** New function `fetch_llama_tokenizer`
-   replaces `_upload_llama_tokenizer` (which copied from the local HF cache).
-   `setup` reads the local token (`HF_TOKEN`, `HF_TOKEN_PATH`, `$HF_HOME/token`,
-   then `~/.cache/huggingface/token` — this machine's `HF_HOME` has no token)
-   and passes it as an **ephemeral** `modal.Secret.from_dict` for that one call;
-   nothing is stored on Modal. Skipped (no token needed) once the tokenizer is
-   on the volume. It loads the tokenizer online once, which writes exactly the
-   cache entries (incl. `.no_exist` markers) the server's offline load reads.
-3. `ROOT` (the parent folder) is no longer referenced by `modal_app.py`.
-
-Verified: `modal run modal_app.py::setup` passed end to end — image built with
-the cloned moshi-rag, weights/dtypes checked, Llama tokenizer offline OK,
-`gest-server` and `moshi.stt` import, BM25 returns the CEO passage. The
-tokenizer *download* path was tested locally into a scratch cache (Modal took
-the "already on the volume" path).
-
-### b. Demo corpus tracked (`Corpus/.gitignore`)
-
-- `!bluebird_*.pdf` added: the three Bluebird PDFs (~4 KB) are tracked, so every
-  clone runs the demo on the same documents. Other PDFs (a real company's) stay
-  ignored so they can't be committed by accident. `.bm25_cache.json` stays
-  ignored (rebuilt from a fingerprint of the PDFs).
-- The interim Modal fallback that generated the PDFs when `Corpus/` was empty
-  was removed again — the docs now ship with the repo.
-- Note: re-running `make_demo_docs.py` rewrites tracked files; commit them if so.
-
-### c. Scripts brought in from `../MIBURI User/scripts/` (copied; originals still there)
-
-| Now at | Purpose |
-|---|---|
-| `tests/test_rag_conditioners.py` | the no-weights conditioner check (`--device cpu --skip-weights`, ~60 s) |
-| `scripts/local/quantize_moshi_q8.py` | MoshiRAG LM → int8 for the 12 GB card |
-| `scripts/local/cast_arc_bf16.py` | ARC encoder fp32 → bf16 (CPU path) |
-| `scripts/local/quantize_arc_q8.py` | ARC encoder → int8 (CUDA only) |
-| `scripts/local/dl_stt.sh` | resumable STT download into the local cache |
-
-- `from paths import PROJECT` (a `MIBURI User` module) replaced with paths derived
-  from each file's location (`parents[3]` = the folder holding this repo,
-  `weights/`, `moshi-rag/`).
-- The test now defaults `HF_HUB_CACHE` to `../miburi/assets_dep/kyutai_cache` and
-  falls back to `~/.cache/huggingface/token`, as `run_rag_demo.sh` does — before
-  that it failed on this machine with a gated-repo 401.
-- `.gitignore`: `!tests/` added in the "MIBURI RAG additions" section (upstream's
-  `tests/` rule left in place above it); comment now points at `scripts/local/`.
-
-Verified: `python tests/test_rag_conditioners.py --device cpu --skip-weights` →
-`OK in 62s` with no env vars set; all scripts `py_compile` / `bash -n` clean.
-
-### d. Docs
-
-- `README.md`: Modal setup is now "clone this repo, `modal setup`,
-  `huggingface-cli login`"; corpus section says the PDFs are tracked; Docs list
-  adds `local_inference.md` and the test.
-- `CLAUDE.md`: layout lists `tests/`, `scripts/local/`; siblings marked local-only;
-  token handling; test command path.
-- `patches/README.md`: Modal applies the patches automatically; pinned SHA;
-  only the STT patch is required.
-- `local_inference.md`: weight-prep script paths.
-
----
-
-## Uncommitted state
-
-```
- M .gitignore  CLAUDE.md  Corpus/.gitignore  README.md  local_inference.md
- M modal_app.py  patches/README.md
-?? Corpus/bluebird_{company_overview,customer_faq,products_and_prices}.pdf
-?? scripts/local/  tests/  handoff.md
-```
-
-## Next steps
-
-- Commit (message to be chosen by the user).
-- Decide whether to delete the originals in `../MIBURI User/scripts/`.
-- Structure items 1, 3–6 above.
-- From `CLAUDE.md` open work: query snapshot is cut off (wait ~0.5 s after
-  `<ret>`), untested corpus questions, `strict=False` checkpoint load, Zoom
-  integration.
+- Run `run_local.py setup` + `serve` on a real 48 GB+ GPU; measure peak VRAM
+  (also unmeasured on Modal) and pin the README figure.
+- `CLAUDE.md` open work: query snapshot cut off (wait ~0.5 s after `<ret>`),
+  untested corpus questions, `strict=False` checkpoint load, Zoom integration.
+- Structure items 5 and 8.
+- Decide whether to delete the originals in `../MIBURI User/scripts/` and the
+  old `../moshi-rag` clone.

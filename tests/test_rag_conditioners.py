@@ -39,7 +39,7 @@ def main() -> int:
     if XF is not None and XF.exists():
         sys.path.insert(0, str(XF))
     os.environ.setdefault("ARC_ENCODER_WEIGHTS", str(ARC_BF16))
-    # As run_rag_demo.sh: the Llama tokenizer comes from the local HF cache, and
+    # As the old local launcher did: the Llama tokenizer comes from the local HF cache, and
     # the gated repo wants a token even for a cache hit, which may sit at the
     # default location when HF_HOME points elsewhere.
     cache = ROOT / "miburi" / "assets_dep" / "kyutai_cache"

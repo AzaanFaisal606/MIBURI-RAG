@@ -15,7 +15,7 @@ their Linears.
 
   python scripts/local/cast_arc_bf16.py
 
-`run_rag_demo.sh` points ARC_ENCODER_WEIGHTS at the result.
+The old local launcher (run_rag_demo.sh) pointed ARC_ENCODER_WEIGHTS at the result.
 """
 
 import argparse

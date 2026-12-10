@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""BM25 retrieval over the PDFs in this folder.
+"""BM25 retrieval over the PDFs in `Corpus/` (or `MIBURI_CORPUS_DIR`).
 
 Deliberately lexical: no embeddings, no vector store, no index server. For a
 handful of papers BM25 is fast, deterministic and needs nothing running, which
@@ -8,24 +8,26 @@ is wrong you are debugging one thing, not two.
 
 Two ways in, matching the two backend forms MIBURI RAG accepts:
 
-    MIBURI_RAG_BACKEND=python:retrieve:retrieve
-    MIBURI_RAG_BACKEND="cmd:/path/to/python /path/to/Corpus/retrieve.py"
+    MIBURI_RAG_BACKEND=python:miburi.rag.backends.bm25:retrieve
+    MIBURI_RAG_BACKEND="cmd:/path/to/python -m miburi.rag.backends.bm25"
 
-Standalone:
-    python Corpus/retrieve.py "what is the gesture codec"
-    echo "what is the gesture codec" | python Corpus/retrieve.py
-    python Corpus/retrieve.py --rebuild        # re-extract, ignoring the cache
+Standalone, from the repo root:
+    python -m miburi.rag.backends.bm25 "what is the gesture codec"
+    echo "what is the gesture codec" | python -m miburi.rag.backends.bm25
+    python -m miburi.rag.backends.bm25 --rebuild    # re-extract, ignoring the cache
 """
 
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from collections import Counter
 from pathlib import Path
 
-CORPUS_DIR = Path(__file__).resolve().parent
+# Default: Corpus/ at the repo root (this file is miburi/rag/backends/bm25.py).
+CORPUS_DIR = Path(os.environ.get("MIBURI_CORPUS_DIR") or Path(__file__).resolve().parents[3] / "Corpus")
 CACHE = CORPUS_DIR / ".bm25_cache.json"
 
 # Passage size is a retrieval-quality knob, not a formatting one. Too small and

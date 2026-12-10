@@ -15,8 +15,8 @@ Results: [`docs/results.md`](docs/results.md).
   into the reply *already in flight*, one frame per step, rather than restarting
   it.
 - **Pluggable retrieval.** The backend is text in, text out
-  (`MIBURI_RAG_BACKEND`). `Corpus/retrieve.py` is the reference one: BM25 over
-  the PDFs in `Corpus/`, no vector store, no server.
+  (`MIBURI_RAG_BACKEND`). `miburi/rag/backends/bm25.py` is the reference one:
+  BM25 over the PDFs in `Corpus/`, no vector store, no server.
 - **Streaming ASR wired in** (Kyutai STT), so the retrieval query is built from
   what the user said rather than from Moshi's own monologue.
 - **Runs without xformers.**
@@ -54,9 +54,45 @@ modal run modal_app.py::session --region eu   # same, pinned to a region (1.15x)
 
 Sessions are capped at 2 h.
 
+## Running it (local)
+
+The same setup as Modal (same weights, flags and environment, from
+`launch_common.py`) on your own GPU, via `run_local.py`.
+
+**Hardware**
+
+- NVIDIA GPU with **48 GB+ VRAM** (e.g. RTX 6000 Ada, A6000, L40S, A100, H100).
+  Everything runs on the GPU at released precision, which needs an estimated
+  ~35 GB. Smaller cards are not supported.
+- A driver that supports CUDA 13 (580+), Linux x86-64, ~32 GB RAM, ~35 GB free disk.
+
+**Install** (from the repo root; the same pins as the Modal image)
+
+```bash
+sudo apt install libgl1 libglib2.0-0 libportaudio2 git
+conda create -n miburi-rag python=3.12 -y && conda activate miburi-rag
+pip install torch==2.9.0 torchaudio==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/cu130
+pip install -r modal_requirements.txt
+pip install --no-deps -r moshi_rag_requirements.txt   # see docs/moshi-fork.md
+```
+
+You also need the Hugging Face access and repo clone listed under the Modal requirements.
+
+**Run**
+
+```bash
+python run_local.py setup    # once: ~31 GB into assets_dep/ and experiments/, then a check
+python run_local.py serve    # open http://localhost:8998 once the models have loaded
+```
+
+Pass extra server flags after `--`, e.g. `python run_local.py serve -- --mixamo-character y_bot`.
+The browser only allows the mic on `localhost` or https. To use the demo from
+another machine, put both ports (8998, 8081) behind an https tunnel and set
+`MIBURI_MOTION_UI_URL` to the viewer's URL.
+
 ## Test corpus
 
-`Corpus/make_demo_docs.py` writes three PDFs about an invented company
+`scripts/make_demo_docs.py` writes three PDFs about an invented company
 (Bluebird Bikes), so any fact the avatar says must have come through retrieval.
 They are tracked in git, so every clone runs the demo on the same documents.
 For your own documents, drop PDFs into `Corpus/`; they are uploaded with the repo.
@@ -65,7 +101,7 @@ For your own documents, drop PDFs into `Corpus/`; they are uploaded with the rep
 
 - [`docs/results.md`](docs/results.md): test results
 - [`docs/moshi-fork.md`](docs/moshi-fork.md): the pinned `moshi-rag` fork (streaming ASR) and how to update it
-- [`docs/local_inference.md`](docs/local_inference.md): running on a 12 GB card; weight prep in `scripts/local/`
+- [`docs/local_inference.md`](docs/local_inference.md): historical notes on the old 12 GB int8 path (weight prep in `scripts/local/`)
 - `tests/test_rag_conditioners.py`: the conditioner check (`--device cpu --skip-weights`, ~70 s, no weights)
 - [`README.upstream.md`](README.upstream.md): upstream's README (training, datasets, citation)
 

@@ -41,6 +41,12 @@ from pathlib import Path
 
 import modal
 
+from launch_common import (
+    AUDIO_PORT, LLAMA_REPO, SERVER_ENV, VISER_PORT,
+    hf_cache, local_hf_token, llama_tokenizer_present, server_args,
+)
+import launch_common
+
 HERE = Path(__file__).resolve().parent          # MIBURI RAG/
 
 APP_NAME = "miburi-rag"
@@ -50,33 +56,10 @@ SESSION_TIMEOUT_S = 2 * 60 * 60                 # hard stop for a forgotten sess
 VOL = "/vol"
 REPO = "/root/rag"                              # this repo, as uploaded
 RUN = "/root/run"                               # writable copy of REPO the server runs in
-HF_CACHE = f"{VOL}/assets_dep/kyutai_cache"     # same layout as miburi/assets_dep/kyutai_cache
+HF_CACHE = hf_cache(VOL)                        # same layout as the repo's assets_dep/kyutai_cache
 
-AUDIO_PORT = 8998
-VISER_PORT = 8081
-
-MOSHI_REPO = "kyutai/moshika-rag-pytorch-bf16"
-ARC_REPO = "kyutai/ARC4_Encoder_Llama"
-STT_REPO = "kyutai/stt-1b-en_fr-candle"
-MIMI_REPO = "kyutai/moshiko-pytorch-bf16"      # loaders.DEFAULT_REPO: Mimi + text tokenizer
-LLAMA_REPO = "meta-llama/Llama-3.2-3B-Instruct"
-ASSETS_REPO = "m-hamza-mughal/miburi-release-assets"
-CKPT_REPO = "m-hamza-mughal/miburi-release-checkpoints"
-GLM_EXP = "demoexp_release_gtdm3_goodspk"
-
-# The same flags as run_rag_demo.sh, with the q8 config and checkpoint swapped
-# for the released bf16 ones and the ASR moved onto the GPU (bf16 there; int8 is
-# only ever applied on CPU).
-SERVER_ARGS = [
-    "--config-path", f"{RUN}/configs/moshika_rag_bf16.json",
-    "--moshi-weight", f"hf://{MOSHI_REPO}/model.safetensors",
-    "--glm-config", f"{RUN}/experiments/{GLM_EXP}/config.yaml",
-    "--glm-cfg-coef", "1.3",
-    "--host", "localhost",
-    "--port", str(AUDIO_PORT),
-    "--viser-port", str(VISER_PORT),
-    "--stt-device", "cuda",
-]
+# Weights, flags and environment live in launch_common.py, shared with run_local.py.
+SERVER_ARGS = server_args(RUN)
 
 app = modal.App(APP_NAME)
 volume = modal.Volume.from_name("miburi-weights", create_if_missing=True)
@@ -96,18 +79,7 @@ image = (
     # moshi-rag for its streaming ASR only, pinned to a fork commit. --no-deps:
     # its declared deps clash with the pins above (see docs/moshi-fork.md).
     .pip_install_from_requirements(str(HERE / "moshi_rag_requirements.txt"), extra_options="--no-deps")
-    .env({
-        "PYTHONPATH": f"{RUN}:{RUN}/Corpus",
-        "HF_HUB_CACHE": HF_CACHE,
-        "HF_HUB_OFFLINE": "1",
-        "MIBURI_RAG_BACKEND": "python:retrieve:retrieve",
-        # As locally: the viewer poses SMPL-X on CPU, on one thread.
-        "MIBURI_VIS_DEVICE": "cpu",
-        "PYTORCH_ALLOC_CONF": "expandable_segments:True",
-        # The server's stdout is a pipe to the Modal log; without this its
-        # lines arrive in delayed blocks, out of order with stderr.
-        "PYTHONUNBUFFERED": "1",
-    })
+    .env({**SERVER_ENV, "PYTHONPATH": RUN, "HF_HUB_CACHE": HF_CACHE})
     .add_local_dir(
         HERE, REPO,
         ignore=[
@@ -120,20 +92,24 @@ image = (
             "assets", "assets/**",
         ],
     )
+    .add_local_python_source("launch_common")
 )
 
 # Downloads need none of the above, only the hub client. Pinned to the runtime's
 # huggingface-hub so the cache layout it writes is the one the server reads.
-dl_image = modal.Image.debian_slim(python_version="3.12").pip_install(
-    "huggingface-hub==0.28.1", "hf_transfer==0.1.9",
-).env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+dl_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("huggingface-hub==0.28.1", "hf_transfer==0.1.9")
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+    .add_local_python_source("launch_common")
+)
 
 
 def _prepare_run_dir() -> Path:
     """Lay out RUN like the local repo: a copy of it plus the two symlinks.
 
     The server resolves `assets_dep/...` and `experiments/...` against its
-    working directory, and retrieve.py writes its BM25 cache next to the PDFs,
+    working directory, and the BM25 backend writes its cache next to the PDFs,
     so it runs from a writable copy rather than the uploaded tree.
     """
     run = Path(RUN)
@@ -149,32 +125,8 @@ def _prepare_run_dir() -> Path:
 @app.function(image=dl_image, volumes={VOL: volume}, cpu=4.0, memory=8192, timeout=3600)
 def fetch_weights() -> None:
     """Fill the volume from Hugging Face. Re-running skips what is already there."""
-    from huggingface_hub import hf_hub_download, snapshot_download
-
     t0 = time.time()
-    files = {
-        MOSHI_REPO: ["config.json", "model.safetensors"],               # 15.4 GB bf16
-        ARC_REPO: ["model.safetensors"],                                # 12.1 GB fp32
-        STT_REPO: ["config.json", "model.safetensors",                  # 2.0 GB bf16
-                   "tokenizer_en_fr_audio_8000.model",
-                   "mimi-pytorch-e351c8d8@125.safetensors"],
-        MIMI_REPO: ["tokenizer-e351c8d8-checkpoint125.safetensors",
-                    "tokenizer_spm_32k_3.model"],
-    }
-    for repo, names in files.items():
-        for name in names:
-            path = hf_hub_download(repo, name, cache_dir=HF_CACHE)
-            print(f"{repo}/{name}: {os.path.getsize(path) / 1e9:.2f} GB", flush=True)
-
-    snapshot_download(
-        ASSETS_REPO, local_dir=f"{VOL}/assets_dep",
-        allow_patterns=["demo-static/**", "mixamo_characters_release/**", "smplx_2020/**"],
-    )
-    print("gesture assets done", flush=True)
-    # The repo's experiments/ subtree lands at /vol/experiments/<run>/...
-    snapshot_download(CKPT_REPO, local_dir=VOL, allow_patterns=["experiments/demoexp_release_*/**"])
-    print("gesture checkpoints done", flush=True)
-
+    launch_common.fetch_weights(VOL)
     volume.commit()
     print(f"volume filled in {time.time() - t0:.0f} s", flush=True)
 
@@ -187,8 +139,7 @@ def fetch_llama_tokenizer() -> None:
     later, including the `.no_exist` markers for optional files it probes for.
     Skipped when already there; only then is no token needed.
     """
-    marker = Path(HF_CACHE) / ("models--" + LLAMA_REPO.replace("/", "--")) / "refs" / "main"
-    if marker.is_file():
+    if llama_tokenizer_present(VOL):
         print(f"{LLAMA_REPO} tokenizer already on the volume", flush=True)
         return
     if not os.environ.get("HF_TOKEN"):
@@ -196,109 +147,20 @@ def fetch_llama_tokenizer() -> None:
             f"{LLAMA_REPO} is gated and not on the volume yet: accept its license on "
             "huggingface.co, then `huggingface-cli login` (or set HF_TOKEN) and re-run setup."
         )
-    os.environ["HF_HUB_OFFLINE"] = "0"   # the image runs offline; this one call may not
-    from huggingface_hub import hf_hub_download
-    from transformers import AutoTokenizer
-
-    hf_hub_download(LLAMA_REPO, "config.json")   # read alongside the tokenizer files
-    tok = AutoTokenizer.from_pretrained(LLAMA_REPO, use_fast=False)
+    launch_common.fetch_llama_tokenizer(VOL)   # the image runs offline; this one call may not
     volume.commit()
-    print(f"fetched {LLAMA_REPO} tokenizer ({type(tok).__name__})", flush=True)
-
-
-def _local_hf_token() -> str | None:
-    """The token `huggingface-cli login` saved, or $HF_TOKEN; read on this machine."""
-    if os.environ.get("HF_TOKEN"):
-        return os.environ["HF_TOKEN"]
-    default = os.path.expanduser("~/.cache/huggingface")
-    # HF_HOME may point at a cache without a token; fall back to the default
-    # location, where `huggingface-cli login` writes it (as run_rag_demo.sh does).
-    for path in (os.environ.get("HF_TOKEN_PATH"),
-                 os.path.join(os.environ.get("HF_HOME", default), "token"),
-                 os.path.join(default, "token")):
-        if path and os.path.isfile(path):
-            token = Path(path).read_text().strip()
-            if token:
-                return token
-    return None
-
-
-def _safetensors_dtypes(path: str) -> dict[str, int]:
-    import json
-    import struct
-
-    with open(path, "rb") as fh:
-        header = json.loads(fh.read(struct.unpack("<Q", fh.read(8))[0]))
-    header.pop("__metadata__", None)
-    out: dict[str, int] = {}
-    for t in header.values():
-        n = 1
-        for d in t["shape"]:
-            n *= d
-        out[t["dtype"]] = out.get(t["dtype"], 0) + n
-    return out
 
 
 @app.function(image=image, volumes={VOL: volume}, cpu=2.0, memory=8192, timeout=900)
 def check() -> None:
     """CPU-only: the image imports, the volume holds the paper-precision weights."""
-    import torch
-    from huggingface_hub import hf_hub_download
-
-    run = _prepare_run_dir()
-    print(f"torch {torch.__version__}, CUDA {torch.version.cuda}, "
-          f"arches {torch.cuda.get_arch_list() if torch.cuda.is_available() else 'n/a (no GPU here)'}")
-
-    expect = {
-        (MOSHI_REPO, "model.safetensors"): "BF16",
-        (ARC_REPO, "model.safetensors"): "F32",
-        (STT_REPO, "model.safetensors"): "BF16",
-    }
-    for (repo, name), dtype in expect.items():
-        path = hf_hub_download(repo, name, cache_dir=HF_CACHE)   # offline: cache only
-        counts = _safetensors_dtypes(path)
-        share = counts.get(dtype, 0) / sum(counts.values())
-        print(f"{repo}/{name}: {os.path.getsize(path) / 1e9:.2f} GB, "
-              f"{sum(counts.values()) / 1e9:.2f}B params, {share:.1%} {dtype}")
-        if share < 0.95:
-            raise RuntimeError(f"{repo}/{name} is not {dtype}: {counts}")
-
-    for rel in [
-        f"experiments/{GLM_EXP}/config.yaml",
-        f"experiments/{GLM_EXP}/speaker_id_to_index.json",
-        f"experiments/{GLM_EXP}/tokens_idle_slices/idle_upper_tokens_slices.npz",
-        "experiments/demoexp_release_uppercodec/last_180.safetensors",
-        "experiments/demoexp_release_lowercodec/last_440.safetensors",
-        "experiments/demoexp_release_facecodec/last_100.safetensors",
-        "assets_dep/demo-static/index.html",
-        "assets_dep/smplx_2020/smplx/SMPLX_NEUTRAL_2020.npz",
-    ]:
-        if not (run / rel).is_file():
-            raise RuntimeError(f"missing on the volume: {rel}")
-    print("gesture checkpoints and assets present")
-
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(LLAMA_REPO, use_fast=False)
-    print(f"Llama tokenizer offline: {type(tok).__name__}, "
-          f"{len(tok('Who is the CEO of Bluebird Bikes?')['input_ids'])} tokens")
-
-    def sh(*cmd: str) -> str:
-        out = subprocess.run(cmd, cwd=run, capture_output=True, text=True)
-        if out.returncode:
-            raise RuntimeError(f"{' '.join(cmd)} failed:\n{out.stdout}\n{out.stderr}")
-        return out.stdout + out.stderr
-
-    # Imports the whole server and the upstream ASR; --help exits before loading.
-    sh(sys.executable, "-m", "miburi.gest-server", "--help")
-    sh(sys.executable, "-c", "from moshi.stt import LocalSpeechToText")
-    print("gest-server and moshi.stt import")
-    print("BM25:", sh(sys.executable, "Corpus/retrieve.py", "who is the CEO").strip()[:300])
+    launch_common.check(_prepare_run_dir(), VOL)
 
 
 @app.local_entrypoint()
 def setup() -> None:
     # Ephemeral: the secret lives only for this call and is never saved on Modal.
-    token = _local_hf_token()
+    token = local_hf_token()
     secrets = [modal.Secret.from_dict({"HF_TOKEN": token})] if token else []
     fetch_llama_tokenizer.with_options(secrets=secrets).remote()
     fetch_weights.remote()

@@ -1,8 +1,7 @@
-# Drop your PDFs in here; retrieve.py indexes whatever it finds.
-# The made-up Bluebird corpus (bluebird_*.pdf, from make_demo_docs.py) is
-# tracked, so every clone runs the demo on the same documents.
+# Drop your PDFs in here; the BM25 backend (miburi/rag/backends/bm25.py)
+# indexes whatever it finds. The made-up Bluebird corpus (bluebird_*.pdf, from
+# scripts/make_demo_docs.py) is tracked, so every clone runs the demo on the
+# same documents.
 *
 !.gitignore
-!retrieve.py
-!make_demo_docs.py
 !bluebird_*.pdf

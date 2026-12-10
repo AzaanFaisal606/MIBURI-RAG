@@ -19,7 +19,7 @@ Always install it with `--no-deps`: upstream's declared deps clash with ours
 `moshi.stt` needs only `pydantic` beyond MIBURI's own deps.
 
 - **Modal:** automatic. `modal_app.py` installs the file in the image.
-- **Local:** `pip install --no-deps -r moshi_rag_requirements.txt` in the `miburi` env.
+- **Local:** `pip install --no-deps -r moshi_rag_requirements.txt` (README "Running it (local)").
 
 ## The fork
 

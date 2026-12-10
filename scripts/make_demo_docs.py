@@ -6,18 +6,20 @@ spoken reply contains one, it came through retrieval. Each sentence names its
 subject in full ("The Sparrow costs ...", not "It costs ...") so any passage
 BM25 returns is self-explanatory on its own.
 
-    python Corpus/make_demo_docs.py          # writes bluebird_*.pdf beside this file
-    python Corpus/retrieve.py --rebuild      # then re-index
+    python scripts/make_demo_docs.py                # writes Corpus/bluebird_*.pdf
+    python -m miburi.rag.backends.bm25 --rebuild    # then re-index
 
 Ask things like "How much does the Sparrow cost?", "Who is the CEO of Bluebird
 Bikes?" or "What is the discount code?" -- the answers are below, word for word.
 """
 
+import os
 from pathlib import Path
 
 import pymupdf
 
-OUT_DIR = Path(__file__).resolve().parent
+# The corpus the BM25 backend reads: MIBURI_CORPUS_DIR, else Corpus/ at the repo root.
+OUT_DIR = Path(os.environ.get("MIBURI_CORPUS_DIR") or Path(__file__).resolve().parents[1] / "Corpus")
 
 DOCS = {
     "bluebird_company_overview.pdf": (

@@ -301,8 +301,8 @@ _gesturefm_kwargs = {
 # MoshiRAG's LM: MIBURI's `_lm_kwargs` plus the retrieval trigger token, the
 # ARC-encoder conditioner that turns a retrieved reference into a per-step
 # sequence, and a `streaming_sum` fuser entry to fold it in. Mirrors
-# `configs/moshika_rag_q8.json`, which is what `run_rag_demo.sh` actually
-# passes; this is the programmatic form, used by the conditioner tests.
+# `configs/moshika_rag_q8.json` (the old local launcher's config); this is the
+# programmatic form, used by the conditioner tests.
 _rag_lm_kwargs = {
     **_lm_kwargs,
     "rag_token_id": 4,

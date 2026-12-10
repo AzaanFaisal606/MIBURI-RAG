@@ -132,9 +132,8 @@ tests/
 # --- MIBURI RAG additions -------------------------------------------------
 # Upstream ignores tests/ (above); ours are tracked.
 !tests/
-# Corpus documents are the user's own; only the retriever is tracked.
+# Corpus documents are the user's own (Corpus/.gitignore re-includes the demo PDFs).
 Corpus/*
-!Corpus/retrieve.py
 !Corpus/.gitignore
 
 # MoshiRAG / ARC weights (28 GB base + derived q8/bf16). Fetched from
